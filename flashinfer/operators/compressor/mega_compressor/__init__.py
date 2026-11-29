@@ -1,0 +1,1 @@
+"""MegaCompressor logical operator package."""
