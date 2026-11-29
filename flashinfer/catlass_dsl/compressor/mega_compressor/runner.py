@@ -2,8 +2,6 @@
 
 from flashinfer import config
 
-from . import kernels
-
 
 class CatlassDslMegaCompressorRunner:
     def __init__(self, _descriptor):
@@ -13,6 +11,10 @@ class CatlassDslMegaCompressorRunner:
                  cu_seqlens=None, seqused=None, start_pos=None, output=None,
                  *, cmp_ratio=2, num_cores=None):
         import torch
+
+        # Imported here, not at module scope: metadata-only discovery must not pull
+        # in torch or the CATLASS DSL (kernels.py imports both).
+        from . import kernels
 
         if config.jit_disabled():
             raise RuntimeError("CATLASS DSL requires JIT (FLASHINFER_NPU_JIT_DISABLE=1)")

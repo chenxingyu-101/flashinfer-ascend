@@ -85,6 +85,10 @@ def infer(arguments, layouts):
         raise ValueError("num_cores must be a positive integer or None")
     if len(x.shape) not in (2, 3):
         raise ValueError("x requires [T, 5120] (packed) or [B, S, 5120] (BSH)")
+    if int(x.shape[-1]) != HIDDEN:
+        # The kernel reads x as [T, 5120] row-major; a narrower last axis would be
+        # over-read on device, so it is rejected before dispatch.
+        raise ValueError("x requires 5120 hidden columns")
     if _shape(wkv) != (HEAD, HIDDEN) or _shape(wgate) != (HEAD, HIDDEN):
         raise ValueError("wkv/wgate require shape [512, 5120]")
     if len(cache.shape) != 3 or int(cache.shape[2]) != ROW:

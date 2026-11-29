@@ -373,7 +373,7 @@ class _Launcher:
         """First launch of this launcher (or every launch under MEGA_FAST_LAUNCH_CHECK=1): the patched payload must
         be byte-equal to the one CATLASS builds for the same arguments.  ``p``: the patched payload buffer."""
         if args is None:
-            raise RuntimeError("fused._Launcher.launch: argument tensors required for the payload check")
+            raise RuntimeError("mega_compressor._Launcher.launch: argument tensors required for the payload check")
         ea, packer = self.packer
         ref = ea.generate_launch_payload(args)
         if bytes(p) != ref:
@@ -392,7 +392,7 @@ class _Launcher:
         if self.fast:
             # steady state (R11): patch the persistent buffer in place and call acl directly (see _init_fast)
             if len(scalars) != self.nsc or len(ptrs) != len(self.poff):
-                raise RuntimeError("fused._Launcher.launch: argument count differs from the compiled signature")
+                raise RuntimeError("mega_compressor._Launcher.launch: argument count differs from the compiled signature")
             if self.dup:
                 for off, p in zip(self.poff, ptrs):
                     struct.pack_into(self.pfmt, self.buf, off, p, p)
