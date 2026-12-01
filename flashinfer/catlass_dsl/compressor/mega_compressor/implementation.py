@@ -55,7 +55,7 @@ IMPLEMENTATION = CatlassDslImplementation(
         # while the kernel accepts every declared-absent control tensor.
         specializations=(
             ("tensor_contract", ("supported",)),
-            ("sequence_layout", ("th_packed", "bsh")),
+            ("sequence_layout", ("th_packed",)),
         ),
         cases=(CapabilityCase(
             name="dual_projection_pool_rmsnorm",

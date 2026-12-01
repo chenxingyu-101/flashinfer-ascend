@@ -5,26 +5,27 @@ cmp_ratio, norm_w, state_block_table=None, cu_seqlens=None, seqused=None,
 start_pos=None, num_cores=None, eps=None)``.  The contract is the Triton
 reference implementation (``references/triton_compressor.py``):
 
-* ``x`` is ``[T, 5120]`` (packed) or ``[B, S, 5120]`` (BSH); ``wkv``/``wgate``
-  are ``[512, 5120]`` BF16, ``norm_w`` is ``[512]`` BF16;
+* ``x`` is packed TH ``[T, 5120]`` only and ``cu_seqlens`` is required (the
+  ``[B + 1]`` INT32 segment offsets): the BSH layout ``[B, S, 5120]`` is not
+  supported; ``wkv``/``wgate`` are ``[512, 5120]`` BF16, ``norm_w`` is ``[512]``
+  BF16;
 * ``state_cache`` is ``[blocks, slots, 1024]`` FP32 and is **updated in place**
   with the last ``slots`` projected rows of every segment (kv in the first 512
   columns, score in the last 512), at ``pos % slots`` of ``state_block_table[b]``;
 * ``cmp_ratio`` is the pooling group size in ``[2, 128]``;
-* ``state_block_table``/``cu_seqlens``/``seqused``/``start_pos`` are optional
-  INT32 device tensors (``None`` keeps the implicit default: identity block
-  table, ``x`` segments, full segments, zero start positions);
+* ``state_block_table``/``seqused``/``start_pos`` are optional INT32 device
+  tensors (``None`` keeps the implicit default: identity block table, full
+  segments, zero start positions);
 * ``num_cores`` is an optional scheduling hint; the result does not depend on it;
 * ``eps`` is the RMSNorm epsilon (a non-negative float; the default ``1e-20`` is
   the reference's constant, and ``None`` is accepted by the runner as the same
   value).  It is a runtime kernel scalar: no value of ``eps`` recompiles or
   specialises the kernel;
-* the returned ``cmp_kv`` is BF16 and **token-aligned** (V4.1): ``[T, 512]``
-  packed, ``[B, S, 512]`` for BSH.  The g-th complete group of segment ``b`` is
-  normalised and written at the row of its last token,
-  ``lo + (g + 1) * cmp_ratio - start_pos[b] % cmp_ratio - 1`` with
-  ``lo = cu_seqlens[b]`` (packed) or ``b * S`` (BSH); every other row is 0.  The
-  caller must not apply another RMSNorm to the output.
+* the returned ``cmp_kv`` is BF16 and **token-aligned** (V4.1): ``[T, 512]``.
+  The g-th complete group of segment ``b`` is normalised and written at the row
+  of its last token, ``lo + (g + 1) * cmp_ratio - start_pos[b] % cmp_ratio - 1``
+  with ``lo = cu_seqlens[b]``; every other row is 0.  The caller must not apply
+  another RMSNorm to the output.
 
 The author schema cannot annotate the in-place cache write (the framework's
 ``Tensor(a!)`` form is reserved for ``torch_declarations``, which an operator
@@ -66,14 +67,13 @@ def _dtype(tensor):
 
 
 def _segment_count(x, cu_seqlens):
-    """(B, T, packed) of one call; packed is defined by ``cu_seqlens`` exactly as in the reference."""
-    if cu_seqlens is not None:
-        if len(cu_seqlens.shape) != 1 or int(cu_seqlens.shape[0]) < 2:
-            raise ValueError("cu_seqlens must be [B + 1] with B >= 1")
-        return int(cu_seqlens.shape[0]) - 1, int(x.shape[0]), True
-    if len(x.shape) == 2:
-        return int(x.shape[0]), int(x.shape[0]), False
-    return int(x.shape[0]), int(x.shape[0]) * int(x.shape[1]), False
+    """(B, T) of one call: B is the segment count of ``cu_seqlens`` (required -- a packed ``x`` has no implicit
+    segment layout), T is the row count of ``x``."""
+    if cu_seqlens is None:
+        raise ValueError("cu_seqlens is required for the packed [T, 5120] input")
+    if len(cu_seqlens.shape) != 1 or int(cu_seqlens.shape[0]) < 2:
+        raise ValueError("cu_seqlens must be [B + 1] with B >= 1")
+    return int(cu_seqlens.shape[0]) - 1, int(x.shape[0])
 
 
 def infer(arguments, layouts):
@@ -93,8 +93,8 @@ def infer(arguments, layouts):
         raise ValueError("num_cores must be a positive integer or None")
     if eps is not None and not (isinstance(eps, (int, float)) and eps >= 0):
         raise ValueError("eps must be a non-negative float or None")
-    if len(x.shape) not in (2, 3):
-        raise ValueError("x requires [T, 5120] (packed) or [B, S, 5120] (BSH)")
+    if len(x.shape) != 2:
+        raise ValueError("x requires [T, 5120]: the BSH layout is not supported")
     if int(x.shape[-1]) != HIDDEN:
         # The kernel reads x as [T, 5120] row-major; a narrower last axis would be
         # over-read on device, so it is rejected before dispatch.
@@ -122,21 +122,16 @@ def infer(arguments, layouts):
             raise ValueError("%s requires a flat int32 tensor" % name)
         if not tensor.is_contiguous():
             raise ValueError("%s must be contiguous" % name)
-    batch, tokens, packed = _segment_count(x, cu_seqlens)
+    batch, tokens = _segment_count(x, cu_seqlens)
     for name in ("state_block_table", "seqused", "start_pos"):
         tensor = arguments.get(name)
         if tensor is not None and int(tensor.shape[0]) != batch:
             raise ValueError("%s requires %d rows" % (name, batch))
-    if packed and int(cu_seqlens.shape[0]) != batch + 1:
-        raise ValueError("cu_seqlens requires B + 1 rows")
     if int(cache.shape[0]) < batch:
         raise ValueError("state_cache requires one block row per segment")
-    # V4.1 token-aligned output: one row per input token (TH [T, 512], BSH [B, S, 512]);
+    # V4.1 token-aligned output (packed TH only): one row per input token, [T, 512];
     # the complete groups land on their last token's row, every other row is 0.
-    if packed:
-        shape = (tokens, HEAD)
-    else:
-        shape = (batch, int(x.shape[1]), HEAD)
+    shape = (tokens, HEAD)
     return Invocation(
         (x, wkv, wgate, cache, norm_w) + tuple(arguments.get(n) for n in OPTIONAL_INPUTS),
         (OutputSpec(shape, "bfloat16", x.device),),
@@ -159,10 +154,10 @@ OPERATOR = OperatorDefinition(
     output_names=OUTPUT_NAMES,
     infer=infer,
     tensor_shapes=(
-        # The leading axis is T for packed inputs and B for BSH; the trailing
-        # axes of x are only fixed at runtime (H = 5120), because one capability
-        # signature cannot describe both ranks.  The optional control tensors are
-        # flat and are validated by infer().
+        # x is packed TH only ([T, 5120]; the BSH layout is not supported): the
+        # capability pins its leading axis T and infer() fixes H = 5120, so the
+        # trailing axes of x are not declared here; the output's G equals T.
+        # The optional control tensors are flat and are validated by infer().
         ("T",), ("D", "H"), ("D", "H"), ("BLK", "SLC", "ROW"), ("D",),
         (1,), (1,), (1,), (1,), ("G",),
     ),
@@ -171,13 +166,14 @@ OPERATOR = OperatorDefinition(
         "x @ [wkv | wgate]^T, softmax-weighted pooling of every complete "
         "cmp_ratio group (segment-head residual rows come from state_cache), "
         "BF16 rounding, RMSNorm with norm_w and eps (runtime scalar, default "
-        "1e-20) and an in-place ring update of state_cache. x is [T, 5120] "
-        "packed or [B, S, 5120] BSH; the output is token-aligned ([T, 512] / "
-        "[B, S, 512]): each complete group is written at its last token's row, "
-        "all other rows are 0, and the caller must not normalise again. The "
-        "capability pins the leading axis and the fixed projection/cache "
-        "dimensions, and infer() fixes H = 5120 for both ranks. The cache write "
-        "(last `slots` rows of every segment, kv in columns [0, 512), score in "
-        "[512, 1024)) is a side effect of the call and is not a declared output."
+        "1e-20) and an in-place ring update of state_cache. x is packed TH "
+        "only ([T, 5120] with cu_seqlens required; the BSH layout is not "
+        "supported) and the output is token-aligned ([T, 512]): each complete "
+        "group is written at its last token's row, all other rows are 0, and "
+        "the caller must not normalise again. The capability pins the leading "
+        "axis and the fixed projection/cache dimensions, and infer() fixes "
+        "H = 5120. The cache write (last `slots` rows of every segment, kv in "
+        "columns [0, 512), score in [512, 1024)) is a side effect of the call "
+        "and is not a declared output."
     ),
 )

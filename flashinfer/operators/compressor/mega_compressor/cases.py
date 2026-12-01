@@ -4,8 +4,9 @@ The oracle is a direct transcription of the Triton reference math
 (``references/triton_compressor.py``): BF16 projections accumulated in FP32,
 a softmax over the ``cmp_ratio`` rows of every complete group, BF16 rounding of
 the pooled row, RMSNorm with ``norm_w`` (eps ``1e-20`` unless the caller passes
-``eps``) and the in-place ring update of ``state_cache``.  The output is
-token-aligned (V4.1): ``[T, 512]`` packed / ``[B, S, 512]`` BSH, every complete
+``eps``) and the in-place ring update of ``state_cache``.  ``x`` is packed TH
+only (``[T, 5120]`` with ``cu_seqlens`` required; the BSH layout is not
+supported).  The output is token-aligned (V4.1): ``[T, 512]``, every complete
 group at its last token's row, all other rows 0.  It runs on the CPU and never
 imports the kernel.
 """
@@ -22,15 +23,12 @@ def initial_cache(torch, blocks, slots):
     return values.reshape(blocks, slots, ROW)
 
 
-def _segments(x, cu_seqlens, batch):
-    """(bases, lengths, packed) with the same layout rule as the reference."""
-    if cu_seqlens is not None:
-        cu = [int(v) for v in cu_seqlens]
-        return cu[:batch], [cu[i + 1] - cu[i] for i in range(batch)], True
-    if len(x.shape) == 2:
-        return [i for i in range(batch)], [int(x.shape[0])] * batch, True
-    return ([i * int(x.shape[1]) for i in range(batch)],
-            [int(x.shape[1])] * batch, False)
+def _segments(cu_seqlens, batch):
+    """(bases, lengths) of the packed segments: ``cu_seqlens`` is required (there is no implicit layout)."""
+    if cu_seqlens is None:
+        raise ValueError("cu_seqlens is required for the packed [T, 5120] input")
+    cu = [int(v) for v in cu_seqlens]
+    return cu[:batch], [cu[i + 1] - cu[i] for i in range(batch)]
 
 
 def _project(torch, rows, wkv, wgate):
@@ -43,26 +41,26 @@ def _project(torch, rows, wkv, wgate):
 def golden(torch, x, wkv, wgate, state_cache, cmp_ratio, norm_w,
            state_block_table=None, cu_seqlens=None, seqused=None, start_pos=None, eps=None):
     """Return ``(cmp_kv, cache_after)``; ``cache_after`` is a CPU FP32 copy.
-    ``cmp_kv`` is token-aligned (V4.1): ``[T, 512]`` packed / ``[B, S, 512]`` BSH, the g-th complete group
+    ``cmp_kv`` is token-aligned (V4.1): ``[T, 512]`` for the packed ``x``, the g-th complete group
     of segment b at row ``lo + (g + 1) ratio - start[b] % ratio - 1`` and 0 elsewhere."""
     ratio = int(cmp_ratio)
-    cu = None if cu_seqlens is None else [int(v) for v in cu_seqlens]
-    batch = len(cu) - 1 if cu is not None else int(x.shape[0])
+    if cu_seqlens is None:
+        raise ValueError("cu_seqlens is required for the packed [T, 5120] input")
+    batch = len(cu_seqlens) - 1
+    bases, lengths = _segments(cu_seqlens, batch)
     eps = RMSNORM_EPS if eps is None else float(eps)
     blocks, slots = int(state_cache.shape[0]), int(state_cache.shape[1])
     cache = state_cache.detach().to("cpu", torch.float32).clone()
     wkv_c, wgate_c = wkv.detach().to("cpu"), wgate.detach().to("cpu")
     norm_c = norm_w.detach().to("cpu", torch.float32)
-    bases, lengths, packed = _segments(x.detach().to("cpu"), cu, batch)
     used = ([int(v) for v in seqused] if seqused is not None else list(lengths))
     start = ([int(v) for v in start_pos] if start_pos is not None else [0] * batch)
     table = ([int(v) for v in state_block_table] if state_block_table is not None
              else list(range(batch)))
     host = x.detach().to("cpu")
-    out = (torch.zeros(int(host.shape[0]), HEAD, dtype=torch.bfloat16) if packed
-           else torch.zeros(batch, int(host.shape[1]), HEAD, dtype=torch.bfloat16))
+    out = torch.zeros(int(host.shape[0]), HEAD, dtype=torch.bfloat16)
     for b in range(batch):
-        rows = host[bases[b]:bases[b] + used[b]] if packed else host[b][:used[b]]
+        rows = host[bases[b]:bases[b] + used[b]]
         kv, score = _project(torch, rows, wkv_c, wgate_c)
         first_group = start[b] // ratio
         residual = start[b] - first_group * ratio
@@ -81,10 +79,7 @@ def golden(torch, x, wkv, wgate, state_cache, cmp_ratio, norm_w,
             row = (pooled * torch.rsqrt(var + eps) * norm_c).to(torch.bfloat16)
             # the group's last token row (relative to the segment start), never before it
             position = (g + 1) * ratio - residual - 1
-            if packed:
-                out[bases[b] + position] = row
-            else:
-                out[b, position] = row
+            out[bases[b] + position] = row
         for i in range(int(used[b])):
             slot = (start[b] + i) % slots
             cache[table[b], slot, :HEAD] = kv[i]
@@ -92,30 +87,25 @@ def golden(torch, x, wkv, wgate, state_cache, cmp_ratio, norm_w,
     return out, cache
 
 
-def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, s=None, blocks=None,
+def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, blocks=None,
            slots=64, cu=None, used=None, start=None, table=None,
            num_cores=None, eps=None, seed=0):
-    """Deterministic inputs, the CPU oracle and the NPU tensors of one case.
-    ``eps`` (V4.1) is passed through to the oracle and, when not ``None``, to the operator."""
+    """Deterministic inputs, the CPU oracle and the NPU tensors of one case: packed ``x`` ``[t, 5120]`` and the
+    ``cu_seqlens`` of ``batch`` segments (``cu`` given, else ``t`` split evenly).  ``eps`` (V4.1) is passed through
+    to the oracle and, when not ``None``, to the operator."""
     rng = torch.Generator().manual_seed(20261129 + seed + int(ratio))
-    if s is not None:
-        x = torch.randn((batch, s, HIDDEN), generator=rng).to(torch.bfloat16)
-        lengths = [int(s)] * batch
-        packed = False
+    if cu is not None:
+        cu = list(cu)
+        lengths = [cu[i + 1] - cu[i] for i in range(len(cu) - 1)]
+        batch = len(lengths)
     else:
-        if cu is not None:
-            cu = list(cu)
-            lengths = [cu[i + 1] - cu[i] for i in range(len(cu) - 1)]
-            batch = len(lengths)
-        else:
-            step = (int(t) + batch - 1) // batch
-            lengths = [min(step, int(t) - i * step) for i in range(batch)]
-            lengths = [max(0, v) for v in lengths]
-            cu = [0]
-            for value in lengths:
-                cu.append(cu[-1] + value)
-        x = torch.randn((int(t), HIDDEN), generator=rng).to(torch.bfloat16)
-        packed = True
+        step = (int(t) + batch - 1) // batch
+        lengths = [min(step, int(t) - i * step) for i in range(batch)]
+        lengths = [max(0, v) for v in lengths]
+        cu = [0]
+        for value in lengths:
+            cu.append(cu[-1] + value)
+    x = torch.randn((int(t), HIDDEN), generator=rng).to(torch.bfloat16)
     wkv = (torch.randn((HEAD, HIDDEN), generator=rng) * 0.02).to(torch.bfloat16)
     wgate = (torch.randn((HEAD, HIDDEN), generator=rng) * 0.02).to(torch.bfloat16)
     norm_w = (torch.rand((HEAD,), generator=rng) * 0.5 + 0.75).to(torch.bfloat16)
@@ -124,7 +114,7 @@ def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, s=None, blocks=None,
     used_l = list(used) if used is not None else list(lengths)
     start_l = list(start) if start is not None else [0] * batch
     table_l = list(table) if table is not None else list(range(batch))
-    cu_t = torch.tensor(cu, dtype=torch.int32) if packed else None
+    cu_t = torch.tensor(cu, dtype=torch.int32)
     used_t = torch.tensor(used_l, dtype=torch.int32)
     start_t = torch.tensor(start_l, dtype=torch.int32)
     table_t = torch.tensor(table_l, dtype=torch.int32)
@@ -134,7 +124,7 @@ def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, s=None, blocks=None,
     args = (x.npu(), wkv.npu(), wgate.npu(), cache.npu(), int(ratio), norm_w.npu())
     options = {
         "state_block_table": table_t.npu(),
-        "cu_seqlens": cu_t.npu() if cu_t is not None else None,
+        "cu_seqlens": cu_t.npu(),
         "seqused": used_t.npu(),
         "start_pos": start_t.npu(),
     }
@@ -152,11 +142,13 @@ def verify_effect(torch, call, args, options, outputs):
     """Check the in-place cache update the fresh output cannot express."""
     x, wkv, wgate, cache, _ratio, _norm_w = args
     blocks, slots = int(cache.shape[0]), int(cache.shape[1])
-    cu = (options.get("cu_seqlens").detach().to("cpu").tolist()
-          if options.get("cu_seqlens") is not None else None)
+    cu = options.get("cu_seqlens")
+    if cu is None:
+        raise ValueError("cu_seqlens is required for the packed [T, 5120] input")
+    cu = cu.detach().to("cpu").tolist()
     host = x.detach().to("cpu")
-    batch = len(cu) - 1 if cu is not None else int(host.shape[0])
-    bases, lengths, _ = _segments(host, cu, batch)
+    batch = len(cu) - 1
+    bases, lengths = _segments(cu, batch)
     used = (options["seqused"].detach().to("cpu").tolist()
             if options.get("seqused") is not None else list(lengths))
     start = (options["start_pos"].detach().to("cpu").tolist()
@@ -168,7 +160,7 @@ def verify_effect(torch, call, args, options, outputs):
     pristine = initial_cache(torch, blocks, slots)
     touched = set()
     for b in range(batch):
-        rows = host[bases[b]:bases[b] + used[b]] if len(host.shape) == 2 else host[b][:used[b]]
+        rows = host[bases[b]:bases[b] + used[b]]
         kv, score = _project(torch, rows, wkv_c, wgate_c)
         expected = {}
         for i in range(int(used[b])):
@@ -204,9 +196,6 @@ CASE_PARAMETERS = (
     dict(t=96, ratio=16, blocks=8, slots=16, table=[3, 0, 7], batch=3, seed=8),
     # scheduling hint must not change the result
     dict(t=96, ratio=8, num_cores=8, seed=9),
-    # BSH layout, with and without a residual group
-    dict(batch=4, s=24, ratio=4, seed=10),
-    dict(batch=2, s=8, ratio=32, start=[3, 1], seed=11),
     # multi-tile shapes of the fused path
     dict(t=256, ratio=4, batch=2, seed=12),
     dict(t=257, ratio=4, batch=1, seed=13),
@@ -214,8 +203,6 @@ CASE_PARAMETERS = (
     dict(t=6, ratio=2, start=[0], seed=14),
     dict(t=6, ratio=2, start=[1], seed=15),
     dict(t=1, ratio=2, start=[0], seed=16),
-    dict(batch=1, s=6, ratio=2, start=[0], seed=17),
-    dict(batch=1, s=6, ratio=2, start=[1], seed=18),
     # start parity on the fused path (B < 4: K-split / co-pool, single row holes at R = 2).
     # The harness calls every case twice on the same cache and expects the same output, so a
     # case with a residual group (start % ratio != 0) must leave the residual slots
@@ -233,9 +220,6 @@ CASE_PARAMETERS = (
     # multi-request, multi-tile fused path: odd starts, seqused < segment length, start = R - 1
     dict(t=384, ratio=4, batch=3, slots=128, start=[1, 0, 3], used=[100, 128, 90], seed=24),
     dict(t=512, ratio=8, slots=512, start=[7], used=[400], seed=25),
-    # BSH with both parities on both paths (B = 2 fused, B = 4 segment-parallel)
-    dict(batch=2, s=12, ratio=2, start=[1, 0], seed=26),
-    dict(batch=4, s=10, ratio=2, start=[1, 0, 1, 0], seed=27),
     # caller eps (runtime scalar) on both paths
     dict(t=96, ratio=4, eps=1e-6, start=[1], slots=128, seed=28),
     dict(t=96, ratio=2, batch=4, eps=1e-6, start=[1, 0, 1, 0], seed=29),

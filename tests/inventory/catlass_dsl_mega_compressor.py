@@ -15,7 +15,7 @@ KERNELS = (
             # optional tensor has no physical layout to check against a fixed set.
             specializations=(
                 ("tensor_contract", ("supported",)),
-                ("sequence_layout", ("th_packed", "bsh")),
+                ("sequence_layout", ("th_packed",)),
             ),
             cases=(CapabilityCase(
                 name="dual_projection_pool_rmsnorm",
@@ -23,10 +23,11 @@ KERNELS = (
                 accumulator_dtypes=("float32",),
             ),),
             shape_ranges=shape_ranges(
-                # Leading axis: T (packed) or B (BSH). The trailing axes of x are
-                # fixed by infer() because one signature cannot cover both ranks.
-                # The four optional control tensors carry no range: an absent one
-                # has no axis to check (infer() validates their lengths instead).
+                # x is packed TH only (leading axis T; the BSH layout is not
+                # supported). The trailing axes of x are fixed by infer(), which
+                # also requires cu_seqlens. The four optional control tensors carry
+                # no range: an absent one has no axis to check (infer() validates
+                # their lengths instead).
                 (
                     ("T",), ("D", "H"), ("D", "H"), ("BLK", "SLC", "ROW"),
                     ("D",), (), (), (), (), ("G",),

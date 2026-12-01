@@ -26,11 +26,12 @@ Kernel layout (one mixed kernel, ``block_num = NB <= 28`` AI cores):
           AIV RMSNorms the pooled rows ``i % 4 == nt`` of both halves.
   short shapes (T < 256) run ``sp_kernel``: one M tile, one segment per AIV, the
   same cube/vector protocol with the x staging done inside the kernel.
-Output (V4.1, token-aligned): TH ``[T, 512]``, BSH ``[B, S, 512]``.  The g-th
-complete group of segment b is written at row ``lo + (g + 1) R - start[b] % R -
-1`` (its last token's row); every other row of the fresh output is written 0 by
-the AIV that owns it (a static share of the rows, after all norm stores).
-RMSNorm takes ``eps`` as a runtime scalar (default ``NORM_EPS``).
+Output (V4.1, token-aligned): packed TH only, ``[T, 512]`` (``cu_seqlens`` is
+required; the BSH layout is not supported, V4.2).  The g-th complete group of
+segment b is written at row ``lo + (g + 1) R - start[b] % R - 1`` (its last
+token's row, ``lo = cu_seqlens[b]``); every other row of the fresh output is
+written 0 by the AIV that owns it (a static share of the rows, after all norm
+stores).  RMSNorm takes ``eps`` as a runtime scalar (default ``NORM_EPS``).
 """
 
 from __future__ import annotations
@@ -721,16 +722,10 @@ def _seg_of_row(meta, B, b, row):
 
 
 @tla.jit
-def _row_done(meta, B, row, R, R64, b0, seg, TH):
+def _row_done(meta, B, row, R, R64, b0):
     """V4.1: the segment whose completed row ``row`` is (``lo + (g + 1) R - start % R - 1`` of one of its complete
-    groups), else -1.  TH: the segment whose used rows contain ``row`` (``_seg_of_row`` scanned from ``b0``);
-    BSH: segment ``row // seg`` when ``row`` lies in its used rows."""
-    if tla.const_expr(TH):
-        bs = _seg_of_row(meta, B, b0, row)
-    else:
-        bs = row // seg
-        if meta[B + bs] <= row - meta[bs]:
-            bs = tla.as_numeric(-1)
+    groups), else -1: the segment whose used rows contain ``row`` (``_seg_of_row`` scanned from ``b0``)."""
+    bs = _seg_of_row(meta, B, b0, row)
     res = tla.as_numeric(-1)
     if bs >= 0:
         smod = (meta[2 * B + bs].to(tla.Int64) % R64).to(tla.Int32)
@@ -741,7 +736,7 @@ def _row_done(meta, B, row, R, R64, b0, seg, TH):
 
 
 @tla.jit
-def _zero_pass(out, ubo, meta, B, out_rows, a, A, R, R64, seg, TH, f_v3_o, f_m3v_o):
+def _zero_pass(out, ubo, meta, B, out_rows, a, A, R, R64, f_v3_o, f_m3v_o):
     """V4.1: every output row of this AIV's share [out_rows a / A, out_rows (a + 1) / A) that is not a completed
     row is written 0 (the output is a fresh buffer).  It runs after all norm stores of the AIV (``f_m3v_o`` is
     waited here, so ``ubo`` is free): SIMD fills ``ubo`` (8 bf16 rows) with 0, ``f_v3_o`` publishes it to MTE3,
@@ -760,7 +755,7 @@ def _zero_pass(out, ubo, meta, B, out_rows, a, A, R, R64, seg, TH, f_v3_o, f_m3v
     run0 = tla.as_numeric(0)                # first row of the open hole
     bs = tla.as_numeric(-1)
     while row < zb:
-        bs = _row_done(meta, B, row, R, R64, bcur, seg, TH)
+        bs = _row_done(meta, B, row, R, R64, bcur)
         if bs >= 0:                         # a completed row: the norm pass wrote it
             bcur = bs
             if run > 0:
@@ -1308,10 +1303,9 @@ def _copool_norm(ubg, ubn, ubo, out, pchg, meta, B, nt, a, A, prowg, R, eps,
 def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tensor, out: tla.Tensor, tilegm: tla.Tensor,
                  flags: tla.Tensor, pflg: tla.Tensor, stg: tla.Tensor, pchg: tla.Tensor, meta: tla.Tensor, tbl: tla.Tensor,
                  gamma: tla.Tensor,
-                 T: tla.Int32, MT: tla.Int32, B: tla.Int32, cs: tla.Int32, seg: tla.Int32,
+                 T: tla.Int32, MT: tla.Int32, B: tla.Int32, cs: tla.Int32,
                  out_rows: tla.Int32, R: tla.Int32, seq: tla.Int32, prowg: tla.Int32, eps: tla.Float32,
                  NB: tla.Constexpr[int], PROW: tla.Constexpr[int], HIST: tla.Constexpr[int],
-                 TH: tla.Constexpr[bool],
                  KG: tla.Constexpr[int] = 1, BMX: tla.Constexpr[int] = BM,
                  STAGED: tla.Constexpr[bool] = False, COPOOL: tla.Constexpr[bool] = False) -> None:
     """R40 K split (KG > 1; the defaults trace the unchanged kernel): the core-starved fused path (B < NB_sp, one
@@ -1323,7 +1317,7 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
     STAGED (T < BMX): x is bound raw and the AIVs copy its rows into the [BM, HIDDEN] scratch
     behind the partial slots (zero pad rows written once by the host) before one grid barrier, in place of the
     stage_x_kernel launch.  KG == 1 keeps the original code paths bit for bit (const_expr branches).
-    ``seg``: the BSH segment length S (0 for TH); ``eps``: the RMSNorm eps (runtime scalar, V4.1)."""
+    ``eps``: the RMSNorm eps (runtime scalar, V4.1)."""
     dtype16 = x.ptr.dtype
     bid = tla.arch.block_idx()
     K64 = tla.Int64(HIDDEN)
@@ -2337,7 +2331,7 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
                              tla.make_tensor(ubo.ptr, _lay2(1, HEAD, HEAD)))
                     tla.set_flag(f_m3v_o)
         # V4.1: the non-completed rows of this AIV's share of the output are written 0 (after every norm store)
-        _zero_pass(out, ubo, meta, B, out_rows, bid * 2 + k, 2 * NB, R, R64, seg, TH, f_v3_o, f_m3v_o)
+        _zero_pass(out, ubo, meta, B, out_rows, bid * 2 + k, 2 * NB, R, R64, f_v3_o, f_m3v_o)
         tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -2371,9 +2365,9 @@ def _prologue_s(meta, tbl, o_sord, B, aid, NA, p, state, cs, cs64, R, R64, HIST,
 @tla.kernel
 def sp_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tensor, out: tla.Tensor, tilegm: tla.Tensor,
               tbl: tla.Tensor, meta: tla.Tensor, gamma: tla.Tensor, xr: tla.Tensor,
-              T: tla.Int32, B: tla.Int32, cs: tla.Int32, seg: tla.Int32,
+              T: tla.Int32, B: tla.Int32, cs: tla.Int32,
               out_rows: tla.Int32, R: tla.Int32, eps: tla.Float32,
-              NB: tla.Constexpr[int], HIST: tla.Constexpr[int], TH: tla.Constexpr[bool],
+              NB: tla.Constexpr[int], HIST: tla.Constexpr[int],
               STAGED: tla.Constexpr[bool], BMX: tla.Constexpr[int], NS: tla.Constexpr[int],
               PDBM: tla.Constexpr[int], PS: tla.Constexpr[int]) -> None:   # R33-04: prologue slots
     """Segment-parallel pooling for one M tile with many segments (``T <= 256``, ``B >= NB``; the half-parallel
@@ -2963,7 +2957,7 @@ def sp_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tens
                         wrp = 1
                         tla.set_flag(f_v2m_t)            # VECTOR -> MTE2 (the SIMD never reads these rows)
         # V4.1: the non-completed rows of this AIV's share of the output are written 0 (after every norm store)
-        _zero_pass(out, ubo, meta, B, out_rows, aid, NA, R, R64, seg, TH, f_v3_o, f_m3v_o)
+        _zero_pass(out, ubo, meta, B, out_rows, aid, NA, R, R64, f_v3_o, f_m3v_o)
         tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -3006,7 +3000,7 @@ def _snap(v):
 def _table_dev(state_block_table, B, device_index):
     """(device int32 table tensor or None, host list or None).  The block table is read by the kernel from GM, so
     a device tensor is never copied to the host (a synchronous D2H per call cost ~70 us on the customer-profile
-    BSH cases): an int32 device tensor is bound in place, an int64 one is cast on the device once per tensor
+    cases): an int32 device tensor is bound in place, an int64 one is cast on the device once per tensor
     identity; a host list / ndarray / CPU tensor is returned as a list and uploaded once per metadata key."""
     t = state_block_table
     if isinstance(t, torch.Tensor) and t.is_npu:
@@ -3127,7 +3121,7 @@ def _owned_bound(ts, te, tws, base, lens, used, start, ratio):
     """Max over (M tile, AIV half) of the number of complete groups whose last row lies in the half's effective
     range [rs, re) -- an upper bound of the pooled rows one AIV finalises for one N tile (every group is
     finalised by the half holding its last row).  ``_buckets`` bounds this for a single segment per half; many
-    one-token segments with a residual group each (decode-like BSH S=1 inputs) reach one row per token, i.e.
+    one-token segments with a residual group each (decode-like one-token inputs) reach one row per token, i.e.
     up to HPR rows per half.  Segments are sorted by base."""
     R = ratio
     lo = np.asarray(base, dtype=np.int64)
@@ -3184,28 +3178,19 @@ def _copool_spans_fit(T, base, used, start, ratio, groups, MT, kg):
     return bool(np.all(rhi - rlo <= HPR))
 
 
-def _host_plan(T, B, seg_row_base, seg_len, used_lens, start_list, ratio, slots, NB_req, is_packed, allow_sp=False):
+def _host_plan(T, B, seg_row_base, seg_len, used_lens, start_list, ratio, slots, NB_req, allow_sp=False):
     """Metadata-derived launch plan (cached by _plan): tile table, output geometry, UB buckets, the
     pchg row count per half and the int32 ``meta`` vector the kernel reads (see fused_kernel for the layout).
-    Output (V4.1, token-aligned): TH ``[T, HEAD]`` / BSH ``[B, S, HEAD]``; ``meta[4B + b]`` (obase) is the
-    output row base of segment b, which is its input row base (cu_seqlens[b] / b S); ``seg`` is the BSH segment
-    length S (0 for TH)."""
+    Output (V4.1, token-aligned, packed TH only): ``[T, HEAD]``; ``meta[4B + b]`` (obase) is the output row
+    base of segment b, which is its input row base ``cu_seqlens[b]``."""
     base = np.asarray(seg_row_base, dtype=np.int32)
     used = np.asarray(used_lens, dtype=np.int32)
     start = np.asarray(start_list, dtype=np.int32)
     lens = np.asarray(seg_len, dtype=np.int32)
     groups = [(s + u) // ratio - s // ratio for s, u in zip(start_list, used_lens)]
-    if is_packed:
-        out_rows = T
-        out_row_offsets = [int(v) for v in seg_row_base]
-        seg = 0
-        shape = (out_rows, HEAD)
-    else:
-        S = int(seg_len[0]) if B else 0
-        out_rows = B * S
-        out_row_offsets = [b * S for b in range(B)]
-        seg = S
-        shape = (B, S, HEAD)
+    out_rows = T
+    out_row_offsets = [int(v) for v in seg_row_base]
+    shape = (out_rows, HEAD)
     MT = (T + BM - 1) // BM
     # segment-parallel mode (sp_kernel): one M tile and enough segments to feed the 2 NB AIVs (B >= NB_sp).  The
     # half-parallel kernel spreads the four N tiles of the tile over four blocks, so per AIV it handles B / 4
@@ -3259,7 +3244,7 @@ def _host_plan(T, B, seg_row_base, seg_len, used_lens, start_list, ratio, slots,
                            tab["tws"], tab["ts"], tab["te"], tab["ioff"], tab["it"], tab["int"]]
                           + ([tab["ins"], _sp_sord(base, used, start, ratio, NB, hist).astype(np.int32)] if sp else [])   # R33-07: LPT deal
                           + ([tab["ikg"], tab["vioff"], tab["vit"], tab["vint"]] if kg > 1 else []))   # R40: K-slice index, vector work lists
-    return (MT, NB, prow, hist, prowg, meta, out_rows, shape, seg, tab, sp, bmx, ns, kg, copool)
+    return (MT, NB, prow, hist, prowg, meta, out_rows, shape, tab, sp, bmx, ns, kg, copool)
 
 
 def _workspace(device_index, NB, MT, B, prowg, sp_only=False, kg=1, bmx=BM):
@@ -3304,26 +3289,24 @@ def _plan(x, state_cache, cmp_ratio, state_block_table, cu_seqlens, seqused,
     scheduling hint -- nothing on tensor data -- so repeated calls with the same
     metadata reuse the plan (and the int32 metadata upload it owns).
     """
+    if len(x.shape) != 2:
+        raise ValueError("x requires [T, 5120]: the BSH layout is not supported")
     ratio = int(cmp_ratio)
     device_index = _device_index(x)
     cu_list, cu_key = _snap(cu_seqlens)
+    if cu_list is None:
+        raise ValueError("cu_seqlens is required for the packed [T, 5120] input")
     used_src, used_key = _snap(seqused)
     start_src, start_key = _snap(start_pos)
-    if cu_list is not None:
-        B = len(cu_list) - 1
-        is_packed = True
-        T = int(x.shape[0])
-    else:
-        B = int(x.shape[0])
-        is_packed = False
-        T = B * int(x.shape[1])
+    B = len(cu_list) - 1
+    T = int(x.shape[0])
     table_dev, table_ent = _table_dev(state_block_table, B, device_index)
     slots = int(state_cache.shape[1])
     cube_cores, _vec_cores = _core_nums(device_index)
     NB_req = min(int(num_cores), cube_cores) if num_cores else cube_cores
     # The key holds the raw control lists (None = the implicit default) and
-    # (is_packed, T, B), which fix the segment geometry.
-    key_meta = (device_index, is_packed, T, B, ratio, slots, NB_req,
+    # (T, B), which fix the segment geometry.
+    key_meta = (device_index, T, B, ratio, slots, NB_req,
                 int(x.shape[-1]), int(state_cache.shape[0]),
                 cu_key, used_key, start_key,
                 b"D" if table_dev is not None else       # device table: read by the kernel
@@ -3333,29 +3316,25 @@ def _plan(x, state_cache, cmp_ratio, state_block_table, cu_seqlens, seqused,
         with _PLAN_LOCK:
             ent = _META_CACHE.get(key_meta)
             if ent is None:
-                ent = _build_plan(x, key_meta, cu_list, used_src, start_src,
-                                  T, B, is_packed, ratio, slots, NB_req)
+                ent = _build_plan(key_meta, cu_list, used_src, start_src,
+                                  T, B, ratio, slots, NB_req)
     return {"ent": ent, "key_meta": key_meta, "device_index": device_index,
             "table_dev": table_dev, "table_ent": table_ent, "T": T, "B": B,
-            "is_packed": is_packed, "slots": slots, "ratio": ratio}
+            "slots": slots, "ratio": ratio}
 
 
-def _build_plan(x, key_meta, cu_list, used_src, start_src, T, B,
-                is_packed, ratio, slots, NB_req):
+def _build_plan(key_meta, cu_list, used_src, start_src, T, B,
+                ratio, slots, NB_req):
     """Compute and cache the plan of one metadata key (see ``_plan``)."""
-    if cu_list is not None:
-        seg_row_base = [cu_list[i] for i in range(B)]
-        seg_len = [cu_list[i + 1] - cu_list[i] for i in range(B)]
-    else:
-        seg_len = [int(x.shape[1])] * B
-        seg_row_base = [i * int(x.shape[1]) for i in range(B)]
+    seg_row_base = [cu_list[i] for i in range(B)]
+    seg_len = [cu_list[i + 1] - cu_list[i] for i in range(B)]
     used_lens = used_src if used_src is not None else list(seg_len)
     start_list = start_src if start_src is not None else [0] * B
-    (MT, NB, prow, hist, prowg, meta, out_rows, shape, seg, tab,
+    (MT, NB, prow, hist, prowg, meta, out_rows, shape, tab,
      sp, bmx, ns, kg, copool) = _host_plan(
         T, B, seg_row_base, seg_len, used_lens, start_list, ratio, slots,
-        NB_req, is_packed, allow_sp=True)
-    ent = [MT, NB, prow, hist, prowg, meta, out_rows, shape, seg, tab,
+        NB_req, allow_sp=True)
+    ent = [MT, NB, prow, hist, prowg, meta, out_rows, shape, tab,
            None, None, None, sp, bmx, ns, kg, copool]
     _META_CACHE[key_meta] = ent
     while len(_META_CACHE) > 64:
@@ -3370,17 +3349,17 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
     not part of the metadata key or the compile key, so no eps value recompiles or specialises anything."""
     ent = plan["ent"]
     device_index = plan["device_index"]
-    T, B, is_packed = plan["T"], plan["B"], plan["is_packed"]
+    T, B = plan["T"], plan["B"]
     slots, ratio = plan["slots"], plan["ratio"]
-    MT, NB, prow, hist, prowg, meta, out_rows, shape, seg, tab = ent[:10]
-    sp, bmx, ns = ent[13], ent[14], ent[15]
+    MT, NB, prow, hist, prowg, meta, out_rows, shape, tab = ent[:9]
+    sp, bmx, ns = ent[12], ent[13], ent[14]
     eps_v = NORM_EPS if eps is None else float(eps)
     assert eps_v >= 0.0, "eps must be non-negative"
     # the kernel takes eps as a Float32 scalar; the launcher patches its 4-byte slot like the int32 scalars
     # (same bytes as the f32 the CATLASS packer writes for tla.Float32(eps_v))
     eps_bits = struct.unpack("<i", struct.pack("<f", eps_v))[0]
-    kg = ent[16] if len(ent) > 16 else 1
-    copool = ent[17] if len(ent) > 17 else False
+    kg = ent[15] if len(ent) > 15 else 1
+    copool = ent[16] if len(ent) > 16 else False
     bx = bmx if kg > 1 else BM                 # R40: cube M-tile rows (trimmed only on the K-split path)
     kstaged = kg > 1 and T < bmx and not copool   # R40 staging (R41-B R5: a co-pooling single tile reads x directly)
     assert T >= 1, "empty input is handled by the caller"
@@ -3416,15 +3395,15 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
         # as if contiguous (writes into rows the caller does not own).
         raise ValueError("state_cache must be contiguous")
     gamma = _gamma_f32(norm_w, device_index)
-    meta_dev = ent[10]        # uploaded once per metadata key (it never changes for it)
+    meta_dev = ent[9]         # uploaded once per metadata key (it never changes for it)
     if meta_dev is None:
-        meta_dev = ent[10] = _meta_upload(meta, x.device)
+        meta_dev = ent[9] = _meta_upload(meta, x.device)
     table_dev = plan["table_dev"]
     if table_dev is None:     # host-list table of this key: uploaded once, like meta
-        table_dev = ent[12]
+        table_dev = ent[11]
         if table_dev is None:
             table_ent = plan["table_ent"]
-            table_dev = ent[12] = torch.tensor(
+            table_dev = ent[11] = torch.tensor(
                 table_ent[0] if table_ent is not None else list(range(B)),
                 dtype=torch.int32, device=x.device)
     tilegm, flags, pflg, stg, pchg = _workspace(device_index, NB, MT, B, prowg, sp, kg, bmx)
@@ -3442,32 +3421,32 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
     if sp:
         pdbm = 1 if ratio <= 32 else (2 if ratio <= 64 else 0)   # R29 plain-path double buffer
         ps = 4 if NB <= 8 else 2            # R33-04 prologue slots (12 / 6 segments per AIV)
-        key = ("sp", NB, hist, is_packed, staged, bmx, device_index, pdbm, 34, ps)
+        key = ("sp", NB, hist, staged, bmx, device_index, pdbm, 34, ps)
         ptrs = (x_ptr, wkv.data_ptr(), wgate.data_ptr(), state_cache.data_ptr(),
                 out.data_ptr(), tilegm.data_ptr(), table_dev.data_ptr(),
                 meta_dev.data_ptr(), gamma.data_ptr(),
                 xr_ptr if staged else x_ptr)
-        scalars = (T, B, slots, seg, out_rows, ratio, eps_bits)
+        scalars = (T, B, slots, out_rows, ratio, eps_bits)
         kernel_fn = sp_kernel
-        consts = (NB, hist, is_packed, staged, bmx, ns, pdbm, ps)
+        consts = (NB, hist, staged, bmx, ns, pdbm, ps)
     elif kg > 1:
-        key = ("fused", NB, prow, hist, is_packed, device_index, 5, kg, bmx, kstaged, copool)   # R40 K split / R41 co-pool
+        key = ("fused", NB, prow, hist, device_index, 5, kg, bmx, kstaged, copool)   # R40 K split / R41 co-pool
         ptrs = (x_ptr, wkv.data_ptr(), wgate.data_ptr(), state_cache.data_ptr(),
                 out.data_ptr(), tilegm.data_ptr(), flags.data_ptr(),
                 pflg.data_ptr(), stg.data_ptr(), pchg.data_ptr(),
                 meta_dev.data_ptr(), table_dev.data_ptr(), gamma.data_ptr())
-        scalars = (T, MT, B, slots, seg, out_rows, ratio, seq, prowg, eps_bits)
+        scalars = (T, MT, B, slots, out_rows, ratio, seq, prowg, eps_bits)
         kernel_fn = fused_kernel
-        consts = (NB, prow, hist, is_packed, kg, bmx, kstaged, copool)
+        consts = (NB, prow, hist, kg, bmx, kstaged, copool)
     else:
-        key = ("fused", NB, prow, hist, is_packed, device_index, 5)   # 5: debug switches removed
+        key = ("fused", NB, prow, hist, device_index, 5)   # 5: debug switches removed
         ptrs = (x_ptr, wkv.data_ptr(), wgate.data_ptr(), state_cache.data_ptr(),
                 out.data_ptr(), tilegm.data_ptr(), flags.data_ptr(),
                 pflg.data_ptr(), stg.data_ptr(), pchg.data_ptr(),
                 meta_dev.data_ptr(), table_dev.data_ptr(), gamma.data_ptr())
-        scalars = (T, MT, B, slots, seg, out_rows, ratio, seq, prowg, eps_bits)
+        scalars = (T, MT, B, slots, out_rows, ratio, seq, prowg, eps_bits)
         kernel_fn = fused_kernel
-        consts = (NB, prow, hist, is_packed)
+        consts = (NB, prow, hist)
     # The kernel reads every tensor argument through .ptr only (all GM layouts are
     # built in-kernel from the int32 scalars), so they are bound with fixed static
     # layouts: the ABI is then bare pointers (144 B payload) instead of dynamic
@@ -3485,7 +3464,7 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
         xr_t = _bind_ptr(xr_ptr if staged else x_ptr, torch.bfloat16, (T * HIDDEN,), (1,), False, device_index)
         args = (x_t, wkv_t, wgate_t, state_t, out_t, tilegm_t, tbl_t, meta_t,
                 gamma_t, xr_t,
-                tla.Int32(T), tla.Int32(B), tla.Int32(slots), tla.Int32(seg),
+                tla.Int32(T), tla.Int32(B), tla.Int32(slots),
                 tla.Int32(out_rows), tla.Int32(ratio), tla.Float32(eps_v))
     else:
         flags_t = _bind_ptr(flags.data_ptr(), torch.int32, (1,), (1,), False, device_index)
@@ -3494,8 +3473,7 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
         pchg_t = _bind_ptr(pchg.data_ptr(), torch.float32, (1, HEAD), (HEAD, 1), False, device_index)
         args = (x_t, wkv_t, wgate_t, state_t, out_t, tilegm_t, flags_t, pflg_t,
                 stg_t, pchg_t, meta_t, tbl_t, gamma_t,
-                tla.Int32(T), tla.Int32(MT), tla.Int32(B), tla.Int32(slots),
-                tla.Int32(seg), tla.Int32(out_rows),
+                tla.Int32(T), tla.Int32(MT), tla.Int32(B), tla.Int32(slots), tla.Int32(out_rows),
                 tla.Int32(ratio), tla.Int32(seq), tla.Int32(prowg), tla.Float32(eps_v))
     return {"kernel": kernel_fn, "consts": consts, "args": args, "ptrs": ptrs,
             "scalars": scalars, "NB": NB, "key": key,

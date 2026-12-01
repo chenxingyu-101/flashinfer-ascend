@@ -24,7 +24,9 @@ cmp_kv = flashinfer.mega_compressor(
 )
 ```
 
-TH（packed，`x` 为 2-D、`cu_seqlens` 必传）：
+仅支持 packed TH（`x` 为 2-D `[T, 5120]`，`cu_seqlens` 必传）；3-D `[B, S, 5120]`（BSH）输入报 `ValueError`。
+
+packed TH 示例（B = 1，`T` 个 token）：
 
 ```python
 cmp_kv = flashinfer.mega_compressor(
@@ -43,9 +45,9 @@ cmp_kv = flashinfer.mega_compressor(
   - `HIDDEN = 5120`
   - `D = 512`（kv / score 各 512 列，cache 行宽 `ROW = 1024`）
 
-- `x`：`[T, 5120]`（packed）或 `[B, S, 5120]`（BSH）
+- `x`：`[T, 5120]`（packed TH，仅此一种布局；`cu_seqlens` 必传）
 - `cmp_ratio ∈ [2, 128]`
-- `T` / 输出行数 `G ∈ [1, 65536]`（V4.1：输出 token 对齐，TH 的行数即 `T`），`BLK ∈ [1, 65536]`，`SLC ∈ [1, 4096]`
+- `T` / 输出行数 `G ∈ [1, 65536]`（V4.1：输出 token 对齐，行数即 `T`），`BLK ∈ [1, 65536]`，`SLC ∈ [1, 4096]`
 - 仅支持 ND 物理布局
 - `state_cache` 按 `state_block_table[b]` 指定的 block、`pos % SLC` 原地更新，属调用的副作用，不是返回值
 
@@ -59,12 +61,12 @@ mega_compressor(x, wkv, wgate, state_cache, cmp_ratio, norm_w,
     kv    = x @ wkv^T
     score = x @ wgate^T
 
-    out = zeros([T, 512] 或 [B, S, 512])          # V4.1: token 对齐
+    out = zeros([T, 512])                           # V4.1: token 对齐
     for 每个 segment b 的每个完整 cmp_ratio 分组 g:
         if 分组头位于 segment 起点之前:      # ratio 不整除 start_pos 时
             分组头的 kv / score 从 state_cache 读取
         pooled = sum(softmax(score) * kv)
-        out[lo_b + (g + 1) * cmp_ratio - start_pos[b] % cmp_ratio - 1] = rmsnorm(pooled, norm_w, eps)
+        out[cu_seqlens[b] + (g + 1) * cmp_ratio - start_pos[b] % cmp_ratio - 1] = rmsnorm(pooled, norm_w, eps)
 
     # 每个 segment 末尾 SLC 行 projection 原地写回 ring cache
     state_cache[blk, pos % SLC] = [kv | score]
@@ -72,7 +74,7 @@ mega_compressor(x, wkv, wgate, state_cache, cmp_ratio, norm_w,
     return out
 ```
 
-- 输出 token 对齐（V4.1）：第 `g` 个完整分组写在它最后一个 token 所在行 `lo + (g + 1) * cmp_ratio - start_pos[b] % cmp_ratio - 1`（TH `lo = cu_seqlens[b]`，BSH `lo = b * S`），其余行（段内空洞、`seqused` 之后、`cu_seqlens[-1]` 之后）严格为 0，每次调用都显式写 0
+- 输出 token 对齐（V4.1）：第 `g` 个完整分组写在它最后一个 token 所在行 `lo + (g + 1) * cmp_ratio - start_pos[b] % cmp_ratio - 1`（`lo = cu_seqlens[b]`），其余行（段内空洞、`seqused` 之后、`cu_seqlens[-1]` 之后）严格为 0，每次调用都显式写 0
 - 输出已完成 RMSNorm，调用方不得再做 RMSNorm
 - `seqused` 限制每个 segment 的有效 token 数；`start_pos` 给出 ring 位置，`start_pos % cmp_ratio != 0` 时会读取上一 token 的历史行
 
@@ -82,13 +84,13 @@ mega_compressor(x, wkv, wgate, state_cache, cmp_ratio, norm_w,
 
 | 参数 | 形状 | 数据类型 | 格式 | 说明 |
 | --- | --- | --- | :---: | --- |
-| `x` | `[T, 5120]` 或 `[B, S, 5120]` | BF16 | ND | packed / BSH 输入 |
+| `x` | `[T, 5120]` | BF16 | ND | packed TH 输入（仅支持此布局） |
 | `wkv` | `[512, 5120]` | BF16 | ND | KV 投影权重 |
 | `wgate` | `[512, 5120]` | BF16 | ND | score 投影权重 |
 | `state_cache` | `[BLK, SLC, 1024]` | FP32 | ND | 分页 ring cache，kv 在列 `[0, 512)`、score 在列 `[512, 1024)` |
 | `norm_w` | `[512]` | BF16 | ND | RMSNorm affine weight |
 | `state_block_table` | `[B]` | INT32 | ND | 可选；缺省为单位映射 |
-| `cu_seqlens` | `[B + 1]` | INT32 | ND | TH 必传，首项为 0、末项为 T |
+| `cu_seqlens` | `[B + 1]` | INT32 | ND | 必传，首项为 0、末项为 T |
 | `seqused` | `[B]` | INT32 | ND | 可选；缺省为整段全有效 |
 | `start_pos` | `[B]` | INT32 | ND | 可选；缺省为 0 |
 
@@ -96,7 +98,7 @@ mega_compressor(x, wkv, wgate, state_cache, cmp_ratio, norm_w,
 
 | 参数 | 形状 | 数据类型 | 格式 | 说明 |
 | --- | --- | --- | :---: | --- |
-| `cmp_kv` | TH：`[T, 512]`；BSH：`[B, S, 512]`（token 对齐） | BF16 | ND | pooling + RMSNorm 结果：完整分组写在它最后一个 token 所在行，其余行每次调用显式写 0；已归一化，调用方不得再做 RMSNorm |
+| `cmp_kv` | `[T, 512]`（token 对齐） | BF16 | ND | pooling + RMSNorm 结果：完整分组写在它最后一个 token 所在行，其余行每次调用显式写 0；已归一化，调用方不得再做 RMSNorm |
 
 ### 属性
 
