@@ -115,3 +115,5 @@ mega_compressor(x, wkv, wgate, state_cache, cmp_ratio, norm_w,
 - 向量段由全部 `2 · NB` 个 AIV 共同承担（token 行、分组、pchg 按份额划分），RMSNorm 按 segment 批处理
 - V4.1：输出 token 对齐后，所有非完成行由各 AIV 按输出行份额（`[G·a/A, G·(a+1)/A)`）在 norm 写入之后统一写 0，连续空洞合并成一次 MTE3；完成行与零行的谓词天然互斥，不加全图 barrier。`eps` 作为 `Float32` 运行时标量随 launch payload 传递，不进 metadata key / 编译 key
 - `KG == 1` 与 segment-parallel 路径的 GEMM / pooling / cache 写回结构不变（V4.1 只改输出几何与 eps 传参）
+- Host 侧对象复用：launch plan 按 metadata key 缓存（`_META_CACHE`，上限 64）、metadata / block-table 的 device 上传每个 plan 一次、workspace 按 device 复用并按需增长、编译结果按编译 key 缓存、payload launcher 按（编译 key, metadata key）缓存（`_LAUNCHERS`，上限 128，FIFO 淘汰）、绑定的 host 张量与 gamma fp32 均缓存；稳态每次调用只重建 desc 与标量并 patch payload，不重复分配
+- 一致性与确定性：不使用 atomic，fp32 partial 按固定 K 片顺序归约；同一输入重复调用输出逐位一致，结果与 `num_cores` 无关。已知例外是 `cmp_ratio = 128` 且 `kg = 2` 的非共池路径上的跨瓦片残留行（PR#23 既有缺陷，客户场景 `cmp_ratio = 2` 不触发），该行内容不确定

@@ -475,7 +475,19 @@ def stage_x_kernel(x: tla.Tensor, scratch: tla.Tensor, T: tla.Int32) -> None:
                 tla.set_flag(f_drained)
 
 
+_LAUNCHER_MAX = 128   # bounded _LAUNCHERS cache: a long run over many shapes / start positions must not keep a
+                      # payload template (and its compiled-call reference) per (compiled key, metadata key) forever
+
+
+def _trim_launchers():
+    """Drop the oldest launcher templates beyond ``_LAUNCHER_MAX`` (FIFO, like ``_META_CACHE``); a dropped pair is
+    rebuilt on its next call (the compiled function itself stays in ``_COMPILED``)."""
+    while len(_LAUNCHERS) > _LAUNCHER_MAX:
+        _LAUNCHERS.pop(next(iter(_LAUNCHERS)))
+
+
 _STAGE_WS = {}    # device index -> [BM, HIDDEN] bf16 staging scratch (T < BM)
+
 
 def _stage_small(x2d, T, device_index):
     """T < BM: stage x into the persistent scratch and return the biased data pointer under which logical
@@ -498,6 +510,8 @@ def _stage_small(x2d, T, device_index):
             L = _LAUNCHERS[lkey] = _Launcher(fn, args, device_index)
             if not L.ok:
                 _LAUNCHERS.pop(lkey, None)
+            else:
+                _trim_launchers()
         if L.ok:
             L.launch(args, (x2d.data_ptr(), buf.data_ptr()), (T,), nb)
             launched = True
@@ -3335,7 +3349,7 @@ def _build_plan(key_meta, cu_list, used_src, start_src, T, B,
         T, B, seg_row_base, seg_len, used_lens, start_list, ratio, slots,
         NB_req, allow_sp=True)
     ent = [MT, NB, prow, hist, prowg, meta, out_rows, shape, tab,
-           None, None, None, sp, bmx, ns, kg, copool]
+           None, None, sp, bmx, ns, kg, copool]       # 9/10: meta_dev / table_dev upload slots
     _META_CACHE[key_meta] = ent
     while len(_META_CACHE) > 64:
         _META_CACHE.pop(next(iter(_META_CACHE)))
@@ -3352,14 +3366,14 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
     T, B = plan["T"], plan["B"]
     slots, ratio = plan["slots"], plan["ratio"]
     MT, NB, prow, hist, prowg, meta, out_rows, shape, tab = ent[:9]
-    sp, bmx, ns = ent[12], ent[13], ent[14]
+    sp, bmx, ns = ent[11], ent[12], ent[13]
     eps_v = NORM_EPS if eps is None else float(eps)
     assert eps_v >= 0.0, "eps must be non-negative"
     # the kernel takes eps as a Float32 scalar; the launcher patches its 4-byte slot like the int32 scalars
     # (same bytes as the f32 the CATLASS packer writes for tla.Float32(eps_v))
     eps_bits = struct.unpack("<i", struct.pack("<f", eps_v))[0]
-    kg = ent[15] if len(ent) > 15 else 1
-    copool = ent[16] if len(ent) > 16 else False
+    kg = ent[14] if len(ent) > 14 else 1
+    copool = ent[15] if len(ent) > 15 else False
     bx = bmx if kg > 1 else BM                 # R40: cube M-tile rows (trimmed only on the K-split path)
     kstaged = kg > 1 and T < bmx and not copool   # R40 staging (R41-B R5: a co-pooling single tile reads x directly)
     assert T >= 1, "empty input is handled by the caller"
@@ -3400,10 +3414,10 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
         meta_dev = ent[9] = _meta_upload(meta, x.device)
     table_dev = plan["table_dev"]
     if table_dev is None:     # host-list table of this key: uploaded once, like meta
-        table_dev = ent[11]
+        table_dev = ent[10]
         if table_dev is None:
             table_ent = plan["table_ent"]
-            table_dev = ent[11] = torch.tensor(
+            table_dev = ent[10] = torch.tensor(
                 table_ent[0] if table_ent is not None else list(range(B)),
                 dtype=torch.int32, device=x.device)
     tilegm, flags, pflg, stg, pchg = _workspace(device_index, NB, MT, B, prowg, sp, kg, bmx)
@@ -3505,6 +3519,8 @@ def _launch(desc):
             launcher = _LAUNCHERS[lkey] = _Launcher(fn, args, desc["device_index"])
             if not launcher.ok:
                 _LAUNCHERS.pop(lkey, None)
+            else:
+                _trim_launchers()
         if launcher.ok:
             launcher.launch(args, ptrs, scalars, NB)
             return
