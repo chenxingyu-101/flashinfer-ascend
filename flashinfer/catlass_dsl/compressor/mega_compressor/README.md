@@ -61,14 +61,16 @@ mega_compressor(x, w_kv, w_gate, state_cache, cmp_ratio, norm_weight_cmpkv,
 | 参数 | 形状 | 数据类型 | 格式 | 说明 |
 | --- | --- | --- | :---: | --- |
 | `x` | `[T, 5120]` | BF16 | ND | token block，`1 ≤ T ≤ 65536` |
-| `w_kv` | `[512, 5120]` | BF16 | ND | KV 投影权重 |
-| `w_gate` | `[512, 5120]` | BF16 | ND | score 投影权重 |
+| `w_kv` | `[512, 5120]` | BF16 | ND / FRACTAL_NZ | KV 投影权重；布局自动识别，见下 |
+| `w_gate` | `[512, 5120]` | BF16 | ND / FRACTAL_NZ | score 投影权重；布局自动识别，见下 |
 | `state_cache` | `[BLK, SLC, 1024]` | FP32 | ND | 分页 ring cache，kv 在列 `[0, 512)`、score 在列 `[512, 1024)` |
 | `norm_weight_cmpkv` | `[512]` | BF16 | ND | RMSNorm affine weight |
 | `state_block_table` | `[B]` | INT32 | ND | 可选；缺省为单位映射 |
 | `cu_seqlens` | `[B + 1]` | INT32 | ND | 必传，首项为 0、末项为 T |
 | `seqused` | `[B]` | INT32 | ND | 可选；缺省为整段全有效 |
 | `start_pos` | `[B]` | INT32 | ND | 可选；缺省为 0 |
+
+`w_kv` / `w_gate` 的布局不加参数，按张量自身的 npu format 自动识别：ND 是 `[512, 5120]` 行主序张量；FRACTAL_NZ 是带 NZ 格式的同一个 `[512, 5120]` 张量，或它的物理 `[320, 32, 16, 16]` view（`(k1, h1, h0, k0)`，`k0` 最快，同一块内存，只能由 2-D NZ `view` 得到）。两个权重必须同为 ND 或同为 NZ（混用报错）。NZ 权重原地读取，不会被转成 ND；精度与 ND 一致。NZ 是兼容性支持（方便已持有 NZ 权重的调用方直接传入），实测设备耗时与 ND 持平（±2%），不承诺收益。
 
 ### 输出
 

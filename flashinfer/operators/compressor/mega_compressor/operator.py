@@ -7,7 +7,11 @@ reference implementation (``references/triton_compressor.py``):
 
 * ``x`` is packed TH ``[T, 5120]`` only and ``cu_seqlens`` is required (the
   ``[B + 1]`` INT32 segment offsets): the BSH layout ``[B, S, 5120]`` is not
-  supported; ``w_kv``/``w_gate`` are ``[512, 5120]`` BF16, ``norm_weight_cmpkv`` is ``[512]``
+  supported; ``w_kv``/``w_gate`` are the ``[512, 5120]`` BF16 matrices, held as the
+  ND row-major tensor or as torch_npu FRACTAL_NZ (the 2-D tensor carrying the NZ
+  format, or its physical ``[320, 32, 16, 16]`` view ``(k1, h1, h0, k0)`` -- the
+  same bytes); the layout is auto-detected from the format tag, both weights must
+  share it, and there is no parameter for it; ``norm_weight_cmpkv`` is ``[512]``
   BF16;
 * ``state_cache`` is ``[blocks, slots, 1024]`` FP32 and is **updated in place**
   with the last ``slots`` projected rows of every segment (kv in the first 512
@@ -48,6 +52,8 @@ MAX_SLOTS = 4096
 MIN_BLOCKS = 1
 MAX_BLOCKS = 65536
 STREAMS = 2  # projection streams: [kv | score]
+NZ_SHAPE = (HIDDEN // 16, HEAD // 16, 16, 16)  # physical (k1, h1, h0, k0) = [320, 32, 16, 16] of a BF16
+                                                # FRACTAL_NZ [512, 5120]: 16 x 16 fractals, k0 fastest
 
 INPUT_NAMES = (
     "x", "w_kv", "w_gate", "state_cache", "norm_weight_cmpkv",
@@ -75,6 +81,24 @@ def _segment_count(x, cu_seqlens):
     return int(cu_seqlens.shape[0]) - 1, int(x.shape[0])
 
 
+def _weight_form(tensor, name, layout):
+    """``True`` for a FRACTAL_NZ weight, ``False`` for the ND one; both are the logical ``[512, 5120]`` BF16 matrix.
+    ND is the 2-D row-major tensor; FRACTAL_NZ is the 2-D tensor carrying the NZ format tag, or its physical
+    ``[320, 32, 16, 16]`` view ``(k1, h1, h0, k0)`` (k0 fastest; the same bytes).  ``layout`` is the framework's
+    physical layout of the tensor (``"ND"`` / ``"NZ"`` / ``"unknown"``; ``None`` when layouts are not checked).
+    A 4-D ``[320, 32, 16, 16]`` tensor without the NZ tag is a row-major (h, k) buffer, not the NZ bytes: rejected
+    like every other shape, as is an unknown format tag."""
+    shape = _shape(tensor)
+    if shape == (HEAD, HIDDEN) and layout in (None, "ND", "NZ"):
+        return layout == "NZ"
+    if shape == NZ_SHAPE and layout in (None, "NZ"):
+        return True
+    raise ValueError(
+        "%s: shape %s with physical layout %s is not a weight; a weight is the ND [512, 5120] row-major tensor, "
+        "or the same [512, 5120] matrix as FRACTAL_NZ (the 2-D tensor, or its physical [320, 32, 16, 16] view)"
+        % (name, shape, layout))
+
+
 def infer(arguments, layouts):
     """Validate metadata and describe the fresh output; never read Tensor values."""
     x = arguments["x"]
@@ -95,8 +119,12 @@ def infer(arguments, layouts):
         # The kernel reads x as [T, 5120] row-major; a narrower last axis would be
         # over-read on device, so it is rejected before dispatch.
         raise ValueError("x requires 5120 hidden columns")
-    if _shape(w_kv) != (HEAD, HIDDEN) or _shape(w_gate) != (HEAD, HIDDEN):
-        raise ValueError("w_kv/w_gate require shape [512, 5120]")
+    kv_nz = _weight_form(w_kv, "w_kv", layouts.get("w_kv") if layouts else None)
+    gate_nz = _weight_form(w_gate, "w_gate", layouts.get("w_gate") if layouts else None)
+    if kv_nz != gate_nz or w_kv.dim() != w_gate.dim():
+        raise ValueError(
+            "w_kv and w_gate must share one layout and form: both the ND [512, 5120] row-major tensors, both "
+            "the [512, 5120] FRACTAL_NZ tensors, or both FRACTAL_NZ as the physical [320, 32, 16, 16] view")
     if len(cache.shape) != 3 or int(cache.shape[2]) != ROW:
         raise ValueError("state_cache requires shape [blocks, slots, 1024]")
     if _shape(norm_weight_cmpkv) != (HEAD,):
@@ -153,8 +181,11 @@ OPERATOR = OperatorDefinition(
         # x is packed TH only ([T, 5120]; the BSH layout is not supported): the
         # capability pins its leading axis T and infer() fixes H = 5120, so the
         # trailing axes of x are not declared here; the output's G equals T.
+        # w_kv / w_gate are the [512, 5120] matrix in ND or FRACTAL_NZ (the 2-D
+        # tensor or its physical [320, 32, 16, 16] view): their axes are pinned
+        # per capability case and validated by infer(), not by a shared name.
         # The optional control tensors are flat and are validated by infer().
-        ("T",), ("D", "H"), ("D", "H"), ("BLK", "SLC", "ROW"), ("D",),
+        ("T",), (), (), ("BLK", "SLC", "ROW"), ("D",),
         (1,), (1,), (1,), (1,), ("G",),
     ),
     description=(
@@ -166,7 +197,9 @@ OPERATOR = OperatorDefinition(
         "only ([T, 5120] with cu_seqlens required; the BSH layout is not "
         "supported) and the output is token-aligned ([T, 512]): each complete "
         "group is written at its last token's row, all other rows are 0, and "
-        "the caller must not normalise again. The capability pins the leading "
+        "the caller must not normalise again. w_kv / w_gate are [512, 5120] in "
+        "ND or FRACTAL_NZ (auto-detected from the format tag, both in one "
+        "layout, no parameter for it). The capability pins the leading "
         "axis and the fixed projection/cache dimensions, and infer() fixes "
         "H = 5120. The cache write (last `slots` rows of every segment, kv in "
         "columns [0, 512), score in [512, 1024)) is a side effect of the call "

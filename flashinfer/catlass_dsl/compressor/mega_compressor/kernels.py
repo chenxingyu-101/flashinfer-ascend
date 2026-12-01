@@ -52,6 +52,9 @@ import catlass.tla as tla
 HIDDEN = 5120
 HEAD = 512
 ROW = 2 * HEAD          # [kv | score]: projection row == cache row
+NZ_FORMAT = 29          # torch_npu ACL_FORMAT_FRACTAL_NZ (``get_npu_format``); ND is 0 (NCHW tag) or 2
+NZ_SHAPE = (HIDDEN // 16, HEAD // 16, 16, 16)        # physical (k1, h1, h0, k0) = [320, 32, 16, 16] of a bf16
+                                                        # FRACTAL_NZ [512, 5120]: 16 x 16 fractals, k0 fastest
 NORM_EPS = 1e-20
 VL = 64                 # one FP32 vector register = 64 lanes
 META_SLOTS = 256        # pinned host metadata ring: one slot per in-flight call (1 MB; wraps only when the host runs > 256 launches ahead)
@@ -1313,6 +1316,29 @@ def _copool_norm(ubg, ubn, ubo, out, pchg, meta, B, nt, a, A, prowg, R, eps,
 # ---------------------------------------------------------------------------
 # kernel
 # ---------------------------------------------------------------------------
+def _w_nz_tile(ptr, rows, h_blk, k_l1, dtype16):
+    """W_NZ: one [rows, BK] tile of a weight held as torch_npu FRACTAL_NZ, i.e. the whole [HEAD, HIDDEN] weight as one
+    GM zN tensor (``make_tensor`` binds the raw pointer; the layout is compile-time).  FRACTAL_NZ of a bf16 [512, 5120]
+    is physical (k1, h1, h0, k0) = [320, 32, 16, 16] with k0 (= C0, 16 bf16 = 32 B) fastest, which is exactly the
+    compact zN order of [heads, k]: h0 stride 16, h1 stride 256, k0 stride 1, k1 stride 512 * 16.  A [rows, 128 k] tile
+    (rows | 128: a whole band of zN rows, head block h_blk, k block k_l1) is rows / 16 x 4 KB contiguous blocks and
+    lands byte for byte in the compact L1 zN buffer (gm zN -> l1 zN: a plain block move).  The ND route reads the same
+    tile as rows x 256 B rows with a 10240 B pitch; the L1 bytes are identical either way, so everything downstream of
+    the L1 buffer (the nZ re-tag, the L0B tile_views, the MMAD) is unchanged."""
+    return tla.tile_view(tla.make_tensor(ptr, tla.make_layout_with_tag((HEAD, HIDDEN), dtype16, tla.arch.zN)),
+                         tla.make_shape(rows, BK), tla.make_coord(h_blk, k_l1))
+
+
+def _w_tile(nd_ptr, ptr, row_w, rows, h_blk, k_l1, dtype16, W_NZ):
+    """The GM tile of a weight for one MTE2 copy (fused KG == 1 / KG > 1 and sp NS == 1 share it).  ND: the row-major
+    [rows, BK] tile (layout ``row_w``) at ``nd_ptr`` -- the 91cdb41 pointer expression, written out at the call site
+    from the same ``ptr`` so the ND kernel is traced op for op as it was.  W_NZ: the zN fractal tile of the
+    FRACTAL_NZ weight at ``ptr`` at head block h_blk (= N tile) and k block k_l1 (see _w_nz_tile)."""
+    if tla.const_expr(W_NZ):
+        return _w_nz_tile(ptr, rows, h_blk, k_l1, dtype16)
+    return tla.make_tensor(nd_ptr, row_w)
+
+
 @tla.kernel
 def fused_kernel(x: tla.Tensor, w_kv: tla.Tensor, w_gate: tla.Tensor, state: tla.Tensor, out: tla.Tensor, tilegm: tla.Tensor,
                  flags: tla.Tensor, pflg: tla.Tensor, stg: tla.Tensor, pchg: tla.Tensor, meta: tla.Tensor, tbl: tla.Tensor,
@@ -1321,7 +1347,8 @@ def fused_kernel(x: tla.Tensor, w_kv: tla.Tensor, w_gate: tla.Tensor, state: tla
                  out_rows: tla.Int32, R: tla.Int32, seq: tla.Int32, prowg: tla.Int32, eps: tla.Float32,
                  NB: tla.Constexpr[int], PROW: tla.Constexpr[int], HIST: tla.Constexpr[int],
                  KG: tla.Constexpr[int] = 1, BMX: tla.Constexpr[int] = BM,
-                 STAGED: tla.Constexpr[bool] = False, COPOOL: tla.Constexpr[bool] = False) -> None:
+                 STAGED: tla.Constexpr[bool] = False, COPOOL: tla.Constexpr[bool] = False,
+                 W_NZ: tla.Constexpr[bool] = False) -> None:
     """R40 K split (KG > 1; the defaults trace the unchanged kernel): the core-starved fused path (B < NB_sp, one
     M tile per 256 rows = 4 MT items on 28 cube cores) deals every N tile as KG K-slice items (t, nt, kg_i), one
     per block, each a [BMX, BN, HIDDEN / KG] GEMM (BMX = the rows the single M tile carries).  The slices write
@@ -1331,7 +1358,8 @@ def fused_kernel(x: tla.Tensor, w_kv: tla.Tensor, w_gate: tla.Tensor, state: tla
     STAGED (T < BMX): x is bound raw and the AIVs copy its rows into the [BM, HIDDEN] scratch
     behind the partial slots (zero pad rows written once by the host) before one grid barrier, in place of the
     stage_x_kernel launch.  KG == 1 keeps the original code paths bit for bit (const_expr branches).
-    ``eps``: the RMSNorm eps (runtime scalar, V4.1)."""
+    ``eps``: the RMSNorm eps (runtime scalar, V4.1).  ``W_NZ``: the weights are torch_npu FRACTAL_NZ instead of
+    ND (auto-detected by the launcher, see ``_weight_nz``); the GM tile views come from ``_w_tile``."""
     dtype16 = x.ptr.dtype
     bid = tla.arch.block_idx()
     K64 = tla.Int64(HIDDEN)
@@ -1430,8 +1458,10 @@ def fused_kernel(x: tla.Tensor, w_kv: tla.Tensor, w_gate: tla.Tensor, state: tla
                 for k_l1 in tla.range(0, k_l1_count):
                     k64 = tla.Int64(k_l1)
                     gm_a = tla.make_tensor(x.ptr + m64 * K64 + k64 * BK64, _lay2(BMX, BK, HIDDEN))
-                    gm_kv = tla.make_tensor(w_kv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
-                    gm_g = tla.make_tensor(w_gate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
+                    kv_ptr = w_kv.ptr
+                    gm_kv = _w_tile(kv_ptr + n64 * HPR64 * K64 + k64 * BK64, kv_ptr, row_w, HPR, nt, k_l1, dtype16, W_NZ)      # R26: kv heads of N tile nt
+                    g_ptr = w_gate.ptr
+                    gm_g = _w_tile(g_ptr + n64 * HPR64 * K64 + k64 * BK64, g_ptr, row_w, HPR, nt, k_l1, dtype16, W_NZ)       # gate heads (same range)
                     l1_a = tla.make_tensor_like(l1a_ptr[0] if l1_buf == 0 else l1a_ptr[1], gm_a)
                     l1_kv_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_kv)        # zN [128, BK] copy destination
                     l1_g_ld = tla.make_tensor_like(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], gm_g)
@@ -1517,8 +1547,10 @@ def fused_kernel(x: tla.Tensor, w_kv: tla.Tensor, w_gate: tla.Tensor, state: tla
                 for k_l1 in tla.range(l1_0, l1_1):
                     k64 = tla.Int64(k_l1)
                     gm_a = tla.make_tensor(xa + m64 * K64 + k64 * BK64, _lay2(rows_a, BK, HIDDEN))
-                    gm_kv = tla.make_tensor(w_kv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
-                    gm_g = tla.make_tensor(w_gate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
+                    kv_ptr = w_kv.ptr
+                    gm_kv = _w_tile(kv_ptr + n64 * HPR64 * K64 + k64 * BK64, kv_ptr, row_w, HPR, nt, k_l1, dtype16, W_NZ)      # R26: kv heads of N tile nt
+                    g_ptr = w_gate.ptr
+                    gm_g = _w_tile(g_ptr + n64 * HPR64 * K64 + k64 * BK64, g_ptr, row_w, HPR, nt, k_l1, dtype16, W_NZ)       # gate heads (same range)
                     l1_a = tla.make_tensor_like(l1a_ptr[0] if l1_buf == 0 else l1a_ptr[1], gm_a_full)
                     l1_kv_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_kv)        # zN [128, BK] copy destination
                     l1_g_ld = tla.make_tensor_like(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], gm_g)
@@ -2383,7 +2415,8 @@ def sp_kernel(x: tla.Tensor, w_kv: tla.Tensor, w_gate: tla.Tensor, state: tla.Te
               out_rows: tla.Int32, R: tla.Int32, eps: tla.Float32,
               NB: tla.Constexpr[int], HIST: tla.Constexpr[int],
               STAGED: tla.Constexpr[bool], BMX: tla.Constexpr[int], NS: tla.Constexpr[int],
-              PDBM: tla.Constexpr[int], PS: tla.Constexpr[int]) -> None:   # R33-04: prologue slots
+              PDBM: tla.Constexpr[int], PS: tla.Constexpr[int],
+              W_NZ: tla.Constexpr[bool] = False) -> None:   # R33-04: prologue slots; W_NZ: FRACTAL_NZ weights (see _w_tile)
     """Segment-parallel pooling for one M tile with many segments (``T <= 256``, ``B >= NB``; the half-parallel
     path of ``fused_kernel`` leaves 2 NB - 4 AIVs idle there and serialises every residual segment behind flag
     round trips).  Cube: the four N tiles of the window [T - BM, T) go to the GM slots ``tilegm`` (slot nt) as in
@@ -2481,8 +2514,10 @@ def sp_kernel(x: tla.Tensor, w_kv: tla.Tensor, w_gate: tla.Tensor, state: tla.Te
                 gm_a = tla.make_tensor(x.ptr + m64 * K64 + k64 * BK64, _lay2(BMX, BK, HIDDEN))
                 l1_a = tla.make_tensor_like(l1a_ptr[0] if l1_buf == 0 else l1a_ptr[1], gm_a)
                 if tla.const_expr(NS == 1):
-                    gm_kv = tla.make_tensor(w_kv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
-                    gm_g = tla.make_tensor(w_gate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
+                    kv_ptr = w_kv.ptr
+                    gm_kv = _w_tile(kv_ptr + n64 * HPR64 * K64 + k64 * BK64, kv_ptr, row_w, HPR, nt, k_l1, dtype16, W_NZ)      # R26: kv heads of N tile nt
+                    g_ptr = w_gate.ptr
+                    gm_g = _w_tile(g_ptr + n64 * HPR64 * K64 + k64 * BK64, g_ptr, row_w, HPR, nt, k_l1, dtype16, W_NZ)       # gate heads (same range)
                     l1_kv_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_kv)        # zN [128, BK] copy destination
                     l1_g_ld = tla.make_tensor_like(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], gm_g)
                     l1_kv = tla.make_tensor(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], nz_w)                 # nZ [BK, 128] view (same bytes)
@@ -2491,7 +2526,13 @@ def sp_kernel(x: tla.Tensor, w_kv: tla.Tensor, w_gate: tla.Tensor, state: tla.Te
                     kv = cc64 < HPR64                                       # R26: the whole item comes from kv or from gate
                     src_ptr = w_kv.ptr if kv else w_gate.ptr
                     h64 = c64 - n64 * HPR64 if kv else c64 - n64 * HPR64 - HPR64   # kv head 128 nt + cc / gate head 128 nt + cc - 128
-                    gm_b = tla.make_tensor(src_ptr + h64 * K64 + k64 * BK64, row_w)
+                    if tla.const_expr(W_NZ):
+                        # NZ: the item's head range [h64, h64 + BNX) is a whole band of BNX rows (BNX | 128) of the selected
+                        # weight: the zN tile at (h64 / BNX, k_l1).  Only the pointer is selected at runtime (a runtime tensor
+                        # selection does not lower); the coord is Int32 like the other tile_views (Int64 // int does not lower).
+                        gm_b = _w_nz_tile(src_ptr, BNX, h64.to(tla.Int32) // BNX, k_l1, dtype16)
+                    else:
+                        gm_b = tla.make_tensor(src_ptr + h64 * K64 + k64 * BK64, row_w)
                     l1_b_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_b)         # zN [BNX, BK] copy destination
                     l1_b = tla.make_tensor(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], nz_w)                # nZ [BK, BNX] view (same bytes)
                 if l1_buf == 0:
@@ -3356,11 +3397,50 @@ def _build_plan(key_meta, cu_list, used_src, start_src, T, B,
     return ent
 
 
+def _weight_nz(w, name):
+    """``True`` if ``w`` is a FRACTAL_NZ weight (torch_npu ACL_FORMAT_FRACTAL_NZ, ``NZ_FORMAT``): the logical 2-D
+    [HEAD, HIDDEN] tensor, or its 4-D physical view ``NZ_SHAPE`` = (k1, h1, h0, k0) = [320, 32, 16, 16] with k0
+    fastest -- the bytes the kernel reads as GM zN (``_w_nz_tile``).  ``False`` for the ND [HEAD, HIDDEN] row-major
+    weight (format 0 / 2), whatever its shape as before the NZ support (the public schema pins the shape).  Shape and
+    format tag only (host metadata, O(1), no device op).  Any other tensor is rejected: a 2-D NZ tensor of another
+    matrix, or a 4-D [320, 32, 16, 16] tensor without the NZ tag, which is a row-major (h, k) buffer whose bytes are
+    not (k1, h1, h0, k0)."""
+    fmt = int(torch.ops.npu.get_npu_format(w))     # the raw dispatcher op (an int): 0.75 us vs 0.84 us of the enum wrapper
+    shape = tuple(w.shape)
+    if len(shape) == 2:
+        if fmt == NZ_FORMAT:
+            if shape == (HEAD, HIDDEN):
+                return True
+        elif fmt in (0, 2):
+            return False
+    elif len(shape) == 4 and shape == NZ_SHAPE and fmt == NZ_FORMAT:
+        return True
+    raise ValueError("%s: dim %d, shape %s, npu format %d is not a weight layout; a weight is the ND [512, 5120] "
+                     "row-major tensor, or the same [512, 5120] tensor as FRACTAL_NZ (or its physical [320, 32, 16, 16] "
+                     "view)" % (name, len(shape), shape, fmt))
+
+
+_WEIGHT_FORMS = {(False, 2): "ND [512, 5120]", (True, 2): "FRACTAL_NZ [512, 5120]", (True, 4): "FRACTAL_NZ [320, 32, 16, 16]"}
+
+
+def _weights_nz(w_kv, w_gate):
+    """``W_NZ`` of a launch: both weights in one layout and one form (both ND, both the 2-D FRACTAL_NZ tensor, or
+    both the 4-D physical view) -- mixed weights are rejected, like the public schema's capability cases do."""
+    kv_nz, g_nz = _weight_nz(w_kv, "w_kv"), _weight_nz(w_gate, "w_gate")
+    if kv_nz != g_nz or w_kv.dim() != w_gate.dim():
+        raise ValueError("w_kv and w_gate must share one layout and form, got %s and %s: both the ND [512, 5120] "
+                         "row-major tensors, both the [512, 5120] FRACTAL_NZ tensors, or both FRACTAL_NZ as the "
+                         "physical [320, 32, 16, 16] view"
+                         % (_WEIGHT_FORMS.get((kv_nz, w_kv.dim()), "?"), _WEIGHT_FORMS.get((g_nz, w_gate.dim()), "?")))
+    return kv_nz
+
+
 def _desc(x, w_kv, w_gate, state_cache, norm_weight_cmpkv, out, plan, eps=None):
     """Bind one launch: workspace, metadata/table uploads, tensor arguments and
     the exact pointers and int32 scalars the steady-state launcher patches.
     ``eps`` (V4.1): the RMSNorm eps, a runtime scalar of the kernel (``None`` keeps ``NORM_EPS``); it is
-    not part of the metadata key or the compile key, so no eps value recompiles or specialises anything."""
+    not part of the metadata key or the compile key, so no eps value recompiles or specialises anything.
+    The weight layout (ND or FRACTAL_NZ, auto-detected; ``w_nz`` of the result) is part of the compile key."""
     ent = plan["ent"]
     device_index = plan["device_index"]
     T, B = plan["T"], plan["B"]
@@ -3380,12 +3460,21 @@ def _desc(x, w_kv, w_gate, state_cache, norm_weight_cmpkv, out, plan, eps=None):
     assert tuple(int(v) for v in out.shape) == tuple(shape), (
         "output shape %s differs from the launch plan %s"
         % (tuple(int(v) for v in out.shape), tuple(shape)))
-    # The weights are read in place by the kernel ([HEAD, HIDDEN] row-major through
-    # the data pointer; no repacked copy): a non-contiguous weight is made contiguous.
-    if not w_kv.is_contiguous():
-        w_kv = w_kv.contiguous()
-    if not w_gate.is_contiguous():
-        w_gate = w_gate.contiguous()
+    # The weights are read in place by the kernel through the data pointer (no repacked copy).
+    # ND ([HEAD, HIDDEN] row-major): a non-contiguous weight is made contiguous.
+    # FRACTAL_NZ (auto-detected by the format tag / shape, ``_weights_nz``; the 2-D tensor or its 4-D physical view):
+    # the kernel reads it as GM zN.  It never goes through ``contiguous()``: the device has no internal-format
+    # copy (it raises) and a copy would only undo the layout -- so it must already be dense.  w_nz is part of the
+    # compile key (below), so the two layouts never share a binary or a launcher.
+    w_nz = _weights_nz(w_kv, w_gate)
+    if w_nz:
+        if not (w_kv.is_contiguous() and w_gate.is_contiguous()):
+            raise ValueError("FRACTAL_NZ w_kv / w_gate must be dense (contiguous): they are read in place, never copied")
+    else:
+        if not w_kv.is_contiguous():
+            w_kv = w_kv.contiguous()
+        if not w_gate.is_contiguous():
+            w_gate = w_gate.contiguous()
     if not x.is_contiguous():
         x = x.contiguous()
     x_ptr = x.data_ptr()
@@ -3435,32 +3524,32 @@ def _desc(x, w_kv, w_gate, state_cache, norm_weight_cmpkv, out, plan, eps=None):
     if sp:
         pdbm = 1 if ratio <= 32 else (2 if ratio <= 64 else 0)   # R29 plain-path double buffer
         ps = 4 if NB <= 8 else 2            # R33-04 prologue slots (12 / 6 segments per AIV)
-        key = ("sp", NB, hist, staged, bmx, device_index, pdbm, 34, ps)
+        key = ("sp", NB, hist, staged, bmx, device_index, pdbm, 34, ps, w_nz)
         ptrs = (x_ptr, w_kv.data_ptr(), w_gate.data_ptr(), state_cache.data_ptr(),
                 out.data_ptr(), tilegm.data_ptr(), table_dev.data_ptr(),
                 meta_dev.data_ptr(), gamma.data_ptr(),
                 xr_ptr if staged else x_ptr)
         scalars = (T, B, slots, out_rows, ratio, eps_bits)
         kernel_fn = sp_kernel
-        consts = (NB, hist, staged, bmx, ns, pdbm, ps)
+        consts = (NB, hist, staged, bmx, ns, pdbm, ps, w_nz)
     elif kg > 1:
-        key = ("fused", NB, prow, hist, device_index, 5, kg, bmx, kstaged, copool)   # R40 K split / R41 co-pool
+        key = ("fused", NB, prow, hist, device_index, 5, kg, bmx, kstaged, copool, w_nz)   # R40 K split / R41 co-pool
         ptrs = (x_ptr, w_kv.data_ptr(), w_gate.data_ptr(), state_cache.data_ptr(),
                 out.data_ptr(), tilegm.data_ptr(), flags.data_ptr(),
                 pflg.data_ptr(), stg.data_ptr(), pchg.data_ptr(),
                 meta_dev.data_ptr(), table_dev.data_ptr(), gamma.data_ptr())
         scalars = (T, MT, B, slots, out_rows, ratio, seq, prowg, eps_bits)
         kernel_fn = fused_kernel
-        consts = (NB, prow, hist, kg, bmx, kstaged, copool)
+        consts = (NB, prow, hist, kg, bmx, kstaged, copool, w_nz)
     else:
-        key = ("fused", NB, prow, hist, device_index, 5)   # 5: debug switches removed
+        key = ("fused", NB, prow, hist, device_index, 5, w_nz)   # 5: debug switches removed
         ptrs = (x_ptr, w_kv.data_ptr(), w_gate.data_ptr(), state_cache.data_ptr(),
                 out.data_ptr(), tilegm.data_ptr(), flags.data_ptr(),
                 pflg.data_ptr(), stg.data_ptr(), pchg.data_ptr(),
                 meta_dev.data_ptr(), table_dev.data_ptr(), gamma.data_ptr())
         scalars = (T, MT, B, slots, out_rows, ratio, seq, prowg, eps_bits)
         kernel_fn = fused_kernel
-        consts = (NB, prow, hist)
+        consts = (NB, prow, hist, 1, BM, False, False, w_nz)   # full arity: the defaults (KG=1, BMX, STAGED, COPOOL) spelled out so w_nz lands on W_NZ
     # The kernel reads every tensor argument through .ptr only (all GM layouts are
     # built in-kernel from the int32 scalars), so they are bound with fixed static
     # layouts: the ABI is then bare pointers (144 B payload) instead of dynamic
@@ -3490,7 +3579,7 @@ def _desc(x, w_kv, w_gate, state_cache, norm_weight_cmpkv, out, plan, eps=None):
                 tla.Int32(T), tla.Int32(MT), tla.Int32(B), tla.Int32(slots), tla.Int32(out_rows),
                 tla.Int32(ratio), tla.Int32(seq), tla.Int32(prowg), tla.Float32(eps_v))
     return {"kernel": kernel_fn, "consts": consts, "args": args, "ptrs": ptrs,
-            "scalars": scalars, "NB": NB, "key": key,
+            "scalars": scalars, "NB": NB, "key": key, "w_nz": w_nz,
             "lkey": (key, plan["key_meta"]), "device_index": device_index}
 
 
