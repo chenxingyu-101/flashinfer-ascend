@@ -10,6 +10,10 @@
 | Atlas A3 系列产品 | × |
 | Atlas A2 系列产品 | × |
 
+## 环境要求
+
+- CATLASS Python DSL `2.3.0`（发行包 `ascend-catlass==2.3.0`）。本算子只支持该版本：管线参数按 2.3.0 写法使用 `tla.pipes.*`，2.2.1 及更早版本不再兼容。
+
 ## 接口
 
 ```python

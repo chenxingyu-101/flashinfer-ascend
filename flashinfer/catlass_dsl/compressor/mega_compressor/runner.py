@@ -24,7 +24,7 @@ class CatlassDslMegaCompressorRunner:
             if error.name != "catlass":
                 raise
             raise RuntimeError(
-                "CATLASS DSL requires ascend-catlass-dsl. Install the 'catlass-dsl' extra."
+                "CATLASS DSL requires ascend-catlass 2.3.0. Install the 'catlass-dsl' extra."
             ) from error
 
         empty = (int(x.shape[0]) == 0 if x.dim() == 2

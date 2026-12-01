@@ -440,9 +440,9 @@ def stage_x_kernel(x: tla.Tensor, scratch: tla.Tensor, T: tla.Int32) -> None:
     (the Design Q shift of the single short M tile) reads exactly the staged rows and never past x.  x and
     scratch are bound as flat 1-D tiles (a kernel argument's rank must match its tiles).  Two UB buffers:
     ``ub0`` holds the zero pattern (written once by SIMD, only read by MTE3), ``ub`` the MTE2 -> MTE3 data path."""
-    f_z = tla.flag("sx_z", tla.arch.VECTOR, tla.arch.MTE3)
-    f_loaded = tla.flag("sx_loaded", tla.arch.MTE2, tla.arch.MTE3)
-    f_drained = tla.flag("sx_drained", tla.arch.MTE3, tla.arch.MTE2)
+    f_z = tla.flag("sx_z", tla.pipes.VECTOR, tla.pipes.MTE3)
+    f_loaded = tla.flag("sx_loaded", tla.pipes.MTE2, tla.pipes.MTE3)
+    f_drained = tla.flag("sx_drained", tla.pipes.MTE3, tla.pipes.MTE2)
     dtype16 = x.ptr.dtype
     ub = tla.make_tensor(tla.allocate(HIDDEN, dtype16, tla.AddressSpace.ub, 512), _lay(HIDDEN))
     ub0 = tla.make_tensor(tla.allocate(HIDDEN, dtype16, tla.AddressSpace.ub, 512), _lay(HIDDEN))
@@ -1108,7 +1108,7 @@ def _copool_work(ubt_flat, ubt_ptr, ubh_ptr, ubh_flat, ubp_flat, ubx, ubw, ubf, 
         tla.set_flag(f_m2v_t)
         tla.set_flag(f_m23_t)
         tla.wait_flag(f_m2v_t)          # VECTOR: the slot rows are copied out
-        tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)   # release the slot (ubt is private)
+        tla.cross_core_set_flag(cv_free, tla.pipes.VECTOR)   # release the slot (ubt is private)
         if MTX == 1:
             _ks_reduce(ubt_flat, tilegm, tla.Int64(0), nt64, rlo - tws1, 0, 0, n, f_m2v_r, f_v2m_r, ubr_flat, RC, BMX, KG)
         else:
@@ -1126,7 +1126,7 @@ def _copool_work(ubt_flat, ubt_ptr, ubh_ptr, ubh_flat, ubp_flat, ubx, ubw, ubf, 
                     _ks_reduce(ubt_flat, tilegm, t2.to(tla.Int64), nt64, rlo - tws2, lo2 - rlo, 0, hi2 - rlo,
                                f_m2v_r, f_v2m_r, ubr_flat, RC, BMX, KG)
     else:
-        tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)   # empty share: release the slot unread (the cube's final wait)
+        tla.cross_core_set_flag(cv_free, tla.pipes.VECTOR)   # empty share: release the slot unread (the cube's final wait)
     # ---- groups [ja, jb): pool whole (the token rows live in ubt rows [., rlo))
     j = tla.as_numeric(0)
     for b2 in tla.range(0, B):
@@ -1368,13 +1368,13 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
         xs_base = tla.recast_ptr(tilegm.ptr, dtype=dtype16) + (MT * (NT * KG * BMX * BN * 2)).to(tla.Int64)
         xa = xs_base + tla.Int64((BM - T) * HIDDEN) if STAGED else x.ptr     # the cube's A operand base
     # ------------------------------------------------------------------ cube
-    l1a_dr = (tla.flag("l1a0_dr", tla.arch.MTE2, tla.arch.MTE1), tla.flag("l1a1_dr", tla.arch.MTE2, tla.arch.MTE1))
-    l1b_dr = (tla.flag("l1b0_dr", tla.arch.MTE2, tla.arch.MTE1), tla.flag("l1b1_dr", tla.arch.MTE2, tla.arch.MTE1))
-    l1a_av = (tla.flag("l1a0_av", tla.arch.MTE1, tla.arch.MTE2), tla.flag("l1a1_av", tla.arch.MTE1, tla.arch.MTE2))
-    l1b_av = (tla.flag("l1b0_av", tla.arch.MTE1, tla.arch.MTE2), tla.flag("l1b1_av", tla.arch.MTE1, tla.arch.MTE2))
-    l0a_av = (tla.flag("l0a0_av", tla.arch.CUBE, tla.arch.MTE1), tla.flag("l0a1_av", tla.arch.CUBE, tla.arch.MTE1))
-    l0b_av = (tla.flag("l0b0_av", tla.arch.CUBE, tla.arch.MTE1), tla.flag("l0b1_av", tla.arch.CUBE, tla.arch.MTE1))
-    l0_ab_dr = tla.flag("l0_ab_dr", tla.arch.MTE1, tla.arch.CUBE)
+    l1a_dr = (tla.flag("l1a0_dr", tla.pipes.MTE2, tla.pipes.MTE1), tla.flag("l1a1_dr", tla.pipes.MTE2, tla.pipes.MTE1))
+    l1b_dr = (tla.flag("l1b0_dr", tla.pipes.MTE2, tla.pipes.MTE1), tla.flag("l1b1_dr", tla.pipes.MTE2, tla.pipes.MTE1))
+    l1a_av = (tla.flag("l1a0_av", tla.pipes.MTE1, tla.pipes.MTE2), tla.flag("l1a1_av", tla.pipes.MTE1, tla.pipes.MTE2))
+    l1b_av = (tla.flag("l1b0_av", tla.pipes.MTE1, tla.pipes.MTE2), tla.flag("l1b1_av", tla.pipes.MTE1, tla.pipes.MTE2))
+    l0a_av = (tla.flag("l0a0_av", tla.pipes.CUBE, tla.pipes.MTE1), tla.flag("l0a1_av", tla.pipes.CUBE, tla.pipes.MTE1))
+    l0b_av = (tla.flag("l0b0_av", tla.pipes.CUBE, tla.pipes.MTE1), tla.flag("l0b1_av", tla.pipes.CUBE, tla.pipes.MTE1))
+    l0_ab_dr = tla.flag("l0_ab_dr", tla.pipes.MTE1, tla.pipes.CUBE)
     cv_ready = tla.cross_flag("cv_ready", mode=2)   # cube -> both AIVs: the N tile is in the AIVs' UB (or the GM slot)
     cv_free = tla.cross_flag("cv_free", mode=2)     # both AIVs -> cube: the destination may be overwritten
     xs01 = tla.cross_flag("xs01", mode=1)     # AIV0 -> AIV1 mid-tile handover (symmetric rendezvous)
@@ -1415,7 +1415,7 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
             # the AIVs stage x before grid barrier #0 and release the A loads after it (MTE2-ordered); this is the
             # only extra cv_free consumption of the staged protocol (one pair of sets per block, see the vector side)
             if nI >= 1:
-                tla.cross_core_wait_flag(cv_free, tla.arch.MTE2)
+                tla.cross_core_wait_flag(cv_free, tla.pipes.MTE2)
         for i in tla.range(0, nI):
             t = meta[o_it + io + i]           # work item (t, nt) = one N tile of one M tile (this block's list)
             nt = meta[o_int + io + i]
@@ -1597,58 +1597,58 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
                 # The short last tile (window shifted back by off > 0) needs effective halves that are not the
                 # UB halves -> the fp32 tile goes to GM slot nt instead and the AIVs MTE2 their effective halves
                 # (row0 = off); same flag protocol, one slot per N tile (one such tile per launch).
-                tla.cross_core_wait_flag(cv_free, tla.arch.FIX)
+                tla.cross_core_wait_flag(cv_free, tla.pipes.FIX)
                 if shifted == 1:
                     dst = tla.make_tensor(tilegm.ptr + n64 * tla.Int64(BM * BN), _lay2(BM, BN, BN))
                     tla.copy(dst, l0_c, tla.params.CopyL0C2DstParams(unit_flag=0b11))
                 else:
                     tla.copy(ubt_full, l0_c,
                              tla.params.CopyL0C2DstParams(unit_flag=0b11, l0c2ub_mode=tla.params.L0C2UBMode.SPLIT_M))
-                tla.cross_core_set_flag(cv_ready, tla.arch.FIX)
+                tla.cross_core_set_flag(cv_ready, tla.pipes.FIX)
             else:
                 # R40: the partial goes to GM slot (t NT + nt) KG + kg (one per slice; the owner adds the other
                 # slices in UB, vector side: shifted route for every tile).  No SPLIT_M for a [BMX, BN] tile: its
                 # row split between the two AIVs is only known for 256 rows.
-                tla.cross_core_wait_flag(cv_free, tla.arch.FIX)
+                tla.cross_core_wait_flag(cv_free, tla.pipes.FIX)
                 slot = (t * NT + nt).to(tla.Int64) * tla.Int64(KG) + kg.to(tla.Int64)
                 dst = tla.make_tensor(tilegm.ptr + slot * tla.Int64(BMX * BN), _lay2(BMX, BN, BN))
                 tla.copy(dst, l0_c, tla.params.CopyL0C2DstParams(unit_flag=0b11))
-                tla.cross_core_set_flag(cv_ready, tla.arch.FIX)
+                tla.cross_core_set_flag(cv_ready, tla.pipes.FIX)
         if nI >= 1:
-            tla.cross_core_wait_flag(cv_free, tla.arch.FIX)     # consumes the AIVs' pre-arm: all flags clear at exit
+            tla.cross_core_wait_flag(cv_free, tla.pipes.FIX)     # consumes the AIVs' pre-arm: all flags clear at exit
         tla.pipe_barrier(tla.pipes.ALL)
     # ------------------------------------------------------------------ vector
-    f_vr_m2 = tla.flag("f_vr_m2", tla.arch.VECTOR, tla.arch.MTE2)     # ready seen -> the load may start
-    f_v2m2_t = tla.flag("f_v2m2_t", tla.arch.VECTOR, tla.arch.MTE2)   # SIMD done reading ubt
-    f_m2v_t = tla.flag("f_m2v_t", tla.arch.MTE2, tla.arch.VECTOR)     # ubt loaded
-    f_m23_t = tla.flag("f_m23_t", tla.arch.MTE2, tla.arch.MTE3)       # ubt loaded -> cache write
-    f_m32_t = tla.flag("f_m32_t", tla.arch.MTE3, tla.arch.MTE2)       # MTE3 done reading ubt
-    f_v3_t = tla.flag("f_v3_t", tla.arch.VECTOR, tla.arch.MTE3)       # residual polls passed -> write
-    f_m3v_t = tla.flag("f_m3v_t", tla.arch.MTE3, tla.arch.VECTOR)     # MTE3 done reading ubt -> release (cv_free)
-    f_v23_t = tla.flag("f_v23_t", tla.arch.VECTOR, tla.arch.MTE3)     # cv_ready seen on VECTOR -> ubt valid for MTE3
+    f_vr_m2 = tla.flag("f_vr_m2", tla.pipes.VECTOR, tla.pipes.MTE2)     # ready seen -> the load may start
+    f_v2m2_t = tla.flag("f_v2m2_t", tla.pipes.VECTOR, tla.pipes.MTE2)   # SIMD done reading ubt
+    f_m2v_t = tla.flag("f_m2v_t", tla.pipes.MTE2, tla.pipes.VECTOR)     # ubt loaded
+    f_m23_t = tla.flag("f_m23_t", tla.pipes.MTE2, tla.pipes.MTE3)       # ubt loaded -> cache write
+    f_m32_t = tla.flag("f_m32_t", tla.pipes.MTE3, tla.pipes.MTE2)       # MTE3 done reading ubt
+    f_v3_t = tla.flag("f_v3_t", tla.pipes.VECTOR, tla.pipes.MTE3)       # residual polls passed -> write
+    f_m3v_t = tla.flag("f_m3v_t", tla.pipes.MTE3, tla.pipes.VECTOR)     # MTE3 done reading ubt -> release (cv_free)
+    f_v23_t = tla.flag("f_v23_t", tla.pipes.VECTOR, tla.pipes.MTE3)     # cv_ready seen on VECTOR -> ubt valid for MTE3
     ubt = tla.make_tensor(ubt_ptr, _lay2(HPR, BN, BN))
     ubt_flat = tla.make_tensor(ubt_ptr, _lay(HPR * BN))
-    f_v3_p = tla.flag("f_v3_p", tla.arch.VECTOR, tla.arch.MTE3)   # ubp filled -> publish
-    f_m3v_p = tla.flag("f_m3v_p", tla.arch.MTE3, tla.arch.VECTOR) # ubp drained
-    f_m32_p = tla.flag("f_m32_p", tla.arch.MTE3, tla.arch.MTE2)   # last pchg publish queued -> norm pass
-    f_v3_x = tla.flag("f_v3_x", tla.arch.VECTOR, tla.arch.MTE3)   # ubx filled
-    f_m3v_x = tla.flag("f_m3v_x", tla.arch.MTE3, tla.arch.VECTOR) # ubx drained
-    f_m2v_c = tla.flag("f_m2v_c", tla.arch.MTE2, tla.arch.VECTOR) # consumed state loaded into ubc
-    f_v2m_c = tla.flag("f_v2m_c", tla.arch.VECTOR, tla.arch.MTE2) # ubc consumed by the merge
-    f_v3_c = tla.flag("f_v3_c", tla.arch.VECTOR, tla.arch.MTE3)   # continuation consumed -> write
-    f_m2v_h = tla.flag("f_m2v_h", tla.arch.MTE2, tla.arch.VECTOR) # ubh loaded
-    f_v2m_h = tla.flag("f_v2m_h", tla.arch.VECTOR, tla.arch.MTE2) # ubh reads complete -> next load (WAR)
-    f_m23_h = tla.flag("f_m23_h", tla.arch.MTE2, tla.arch.MTE3)   # history reads -> own cache write
-    f_v3_w = tla.flag("f_v3_w", tla.arch.VECTOR, tla.arch.MTE3)   # ubw filled
-    f_m3v_w = tla.flag("f_m3v_w", tla.arch.MTE3, tla.arch.VECTOR) # ubw drained
-    f_m2v_f = tla.flag("f_m2v_f", tla.arch.MTE2, tla.arch.VECTOR) # flag slot copied
-    f_m2v_g = tla.flag("f_m2v_g", tla.arch.MTE2, tla.arch.VECTOR) # gamma loaded
-    f_m2v_n = tla.flag("f_m2v_n", tla.arch.MTE2, tla.arch.VECTOR) # ubn loaded
-    f_v3_o = tla.flag("f_v3_o", tla.arch.VECTOR, tla.arch.MTE3)   # ubo filled
-    f_m3v_o = tla.flag("f_m3v_o", tla.arch.MTE3, tla.arch.VECTOR) # ubo drained
-    f_m32_n = tla.flag("f_m32_n", tla.arch.MTE3, tla.arch.MTE2)   # ubo stored -> next ubn load
-    f_m2v_x = tla.flag("f_m2v_x", tla.arch.MTE2, tla.arch.VECTOR) # tail state loaded into ubx (deferred row)
-    f_v2m_x = tla.flag("f_v2m_x", tla.arch.VECTOR, tla.arch.MTE2) # ubx consumed by the merge
+    f_v3_p = tla.flag("f_v3_p", tla.pipes.VECTOR, tla.pipes.MTE3)   # ubp filled -> publish
+    f_m3v_p = tla.flag("f_m3v_p", tla.pipes.MTE3, tla.pipes.VECTOR) # ubp drained
+    f_m32_p = tla.flag("f_m32_p", tla.pipes.MTE3, tla.pipes.MTE2)   # last pchg publish queued -> norm pass
+    f_v3_x = tla.flag("f_v3_x", tla.pipes.VECTOR, tla.pipes.MTE3)   # ubx filled
+    f_m3v_x = tla.flag("f_m3v_x", tla.pipes.MTE3, tla.pipes.VECTOR) # ubx drained
+    f_m2v_c = tla.flag("f_m2v_c", tla.pipes.MTE2, tla.pipes.VECTOR) # consumed state loaded into ubc
+    f_v2m_c = tla.flag("f_v2m_c", tla.pipes.VECTOR, tla.pipes.MTE2) # ubc consumed by the merge
+    f_v3_c = tla.flag("f_v3_c", tla.pipes.VECTOR, tla.pipes.MTE3)   # continuation consumed -> write
+    f_m2v_h = tla.flag("f_m2v_h", tla.pipes.MTE2, tla.pipes.VECTOR) # ubh loaded
+    f_v2m_h = tla.flag("f_v2m_h", tla.pipes.VECTOR, tla.pipes.MTE2) # ubh reads complete -> next load (WAR)
+    f_m23_h = tla.flag("f_m23_h", tla.pipes.MTE2, tla.pipes.MTE3)   # history reads -> own cache write
+    f_v3_w = tla.flag("f_v3_w", tla.pipes.VECTOR, tla.pipes.MTE3)   # ubw filled
+    f_m3v_w = tla.flag("f_m3v_w", tla.pipes.MTE3, tla.pipes.VECTOR) # ubw drained
+    f_m2v_f = tla.flag("f_m2v_f", tla.pipes.MTE2, tla.pipes.VECTOR) # flag slot copied
+    f_m2v_g = tla.flag("f_m2v_g", tla.pipes.MTE2, tla.pipes.VECTOR) # gamma loaded
+    f_m2v_n = tla.flag("f_m2v_n", tla.pipes.MTE2, tla.pipes.VECTOR) # ubn loaded
+    f_v3_o = tla.flag("f_v3_o", tla.pipes.VECTOR, tla.pipes.MTE3)   # ubo filled
+    f_m3v_o = tla.flag("f_m3v_o", tla.pipes.MTE3, tla.pipes.VECTOR) # ubo drained
+    f_m32_n = tla.flag("f_m32_n", tla.pipes.MTE3, tla.pipes.MTE2)   # ubo stored -> next ubn load
+    f_m2v_x = tla.flag("f_m2v_x", tla.pipes.MTE2, tla.pipes.VECTOR) # tail state loaded into ubx (deferred row)
+    f_v2m_x = tla.flag("f_v2m_x", tla.pipes.VECTOR, tla.pipes.MTE2) # ubx consumed by the merge
     ubh_ptr = tla.allocate(HIST * BN, tla.Float32, tla.AddressSpace.ub, 256)
     ubh_flat = tla.make_tensor(ubh_ptr, _lay(HIST * BN))
     ubp_ptr = tla.allocate(PROW * 128, tla.Float32, tla.AddressSpace.ub, 256)
@@ -1663,8 +1663,8 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
     ubf = tla.make_tensor(tla.allocate(FW, tla.Int32, tla.AddressSpace.ub, 256), _lay(FW))
     if tla.const_expr(KG > 1):                  # R40 reduction: the owner sums the other K slices into ubt
         RC = RC_KS if HIST <= 16 else RC_KS // 2  # UB budget: 246 KB at HIST 16, 250 KB at HIST 64 (limit 248 KiB usable)
-        f_m2v_r = (tla.flag("f_m2v_r0", tla.arch.MTE2, tla.arch.VECTOR), tla.flag("f_m2v_r1", tla.arch.MTE2, tla.arch.VECTOR))
-        f_v2m_r = (tla.flag("f_v2m_r0", tla.arch.VECTOR, tla.arch.MTE2), tla.flag("f_v2m_r1", tla.arch.VECTOR, tla.arch.MTE2))
+        f_m2v_r = (tla.flag("f_m2v_r0", tla.pipes.MTE2, tla.pipes.VECTOR), tla.flag("f_m2v_r1", tla.pipes.MTE2, tla.pipes.VECTOR))
+        f_v2m_r = (tla.flag("f_v2m_r0", tla.pipes.VECTOR, tla.pipes.MTE2), tla.flag("f_v2m_r1", tla.pipes.VECTOR, tla.pipes.MTE2))
         ubr_ptr = (tla.allocate(RC * BN, tla.Float32, tla.AddressSpace.ub, 256),     # two RC x 256 f32 chunks (ping-pong)
                    tla.allocate(RC * BN, tla.Float32, tla.AddressSpace.ub, 256))
         ubr = (tla.make_tensor(ubr_ptr[0], _lay2(RC, BN, BN)), tla.make_tensor(ubr_ptr[1], _lay2(RC, BN, BN)))
@@ -1672,8 +1672,8 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
     else:
         f_m2v_r = f_v2m_r = ubr = ubr_flat = None
     if tla.const_expr(STAGED):                 # R40 fused staging: x row in UB -> scratch (MTE2 -> MTE3)
-        f_s23 = tla.flag("f_s23", tla.arch.MTE2, tla.arch.MTE3)
-        f_s32 = tla.flag("f_s32", tla.arch.MTE3, tla.arch.MTE2)
+        f_s23 = tla.flag("f_s23", tla.pipes.MTE2, tla.pipes.MTE3)
+        f_s32 = tla.flag("f_s32", tla.pipes.MTE3, tla.pipes.MTE2)
     else:
         f_s23 = f_s32 = None
     with tla.vector():
@@ -1706,15 +1706,15 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
                 tla.copy(_flat(xs_base, HIDDEN, (BM - T + r).to(tla.Int64) * K64), ubrow)
                 tla.set_flag(f_s32)
             tla.pipe_barrier(tla.pipes.ALL)
-            tla.cross_core_set_flag(gbar, tla.arch.MTE3)
-            tla.cross_core_wait_flag(gbar, tla.arch.MTE2)
-            tla.cross_core_set_flag(cv_free, tla.arch.MTE2)         # -> the cubes' pre-loop MTE2 wait (A loads): same pipe as the barrier wait
+            tla.cross_core_set_flag(gbar, tla.pipes.MTE3)
+            tla.cross_core_wait_flag(gbar, tla.pipes.MTE2)
+            tla.cross_core_set_flag(cv_free, tla.pipes.MTE2)         # -> the cubes' pre-loop MTE2 wait (A loads): same pipe as the barrier wait
         # pre-arms: buffers free / nothing in flight (each is waited once per use and re-set after it).
         # STAGED: on MTE2, i.e. ordered after the barrier wait above -- on VECTOR the token could be the one the cubes'
         # pre-loop wait consumes, before the staged x rows are in place (the barrier wait stalls MTE2 only).
         tla.set_flag(f_v2m2_t)
         tla.set_flag(f_m32_t)
-        tla.cross_core_set_flag(cv_free, tla.arch.MTE2 if STAGED else tla.arch.VECTOR)   # the UB halves / GM slots are free: opens the hand-off
+        tla.cross_core_set_flag(cv_free, tla.pipes.MTE2 if STAGED else tla.pipes.VECTOR)   # the UB halves / GM slots are free: opens the hand-off
         gam_done = tla.as_numeric(0)
         # carried across the item loop into the deferred phase after the grid barrier (DSL rule: initialise
         # before a dynamic loop): ubx published and not yet drained
@@ -1750,13 +1750,13 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
             ioc = meta[o_ioff + bid]
             nIc = meta[o_ioff + bid + 1] - ioc
             for ia in tla.range(0, nIc):
-                tla.cross_core_wait_flag(cv_ready, tla.arch.VECTOR)               # this block's slice is written
+                tla.cross_core_wait_flag(cv_ready, tla.pipes.VECTOR)               # this block's slice is written
                 if tla.const_expr(not COPOOL):                                    # (co-pooling: _copool_work releases once per AIV)
                     if meta[o_ikg + ioc + ia] != 0:
-                        tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)         # helper: -> the cube's final wait
+                        tla.cross_core_set_flag(cv_free, tla.pipes.VECTOR)         # helper: -> the cube's final wait
             tla.pipe_barrier(tla.pipes.ALL)
-            tla.cross_core_set_flag(gbar, tla.arch.MTE3)
-            tla.cross_core_wait_flag(gbar, tla.arch.MTE2)
+            tla.cross_core_set_flag(gbar, tla.pipes.MTE3)
+            tla.cross_core_wait_flag(gbar, tla.pipes.MTE2)
             if tla.const_expr(COPOOL):
                 # R41: one M tile -- the 2 KG AIVs of every N tile co-pool it (no owner items); the final grid
                 # barrier below is the pchg exchange, the norm pass follows it
@@ -1857,7 +1857,7 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
             n_loc = tla.as_numeric(0)      # ubp rows of the current chunk (= n_owned - cb_base)
             dst0 = tla.as_numeric(0)       # first pchg row of the current chunk (DSL rule: initialised before the loop)
             if tla.const_expr(KG == 1):
-                tla.cross_core_wait_flag(cv_ready, tla.arch.VECTOR)   # this N tile is in ubt (SPLIT_M) / in GM slot nt
+                tla.cross_core_wait_flag(cv_ready, tla.pipes.VECTOR)   # this N tile is in ubt (SPLIT_M) / in GM slot nt
             if shifted == 1:
                 tla.set_flag(f_vr_m2)
                 tla.wait_flag(f_vr_m2)          # MTE2: ordered after the ready wait
@@ -1885,7 +1885,7 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
             hist_any = tla.as_numeric(0)
             if shifted == 1:
                 tla.wait_flag(f_m2v_t)      # VECTOR: the GM slot has been copied out
-                tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)   # release the slot now (ubt is private)
+                tla.cross_core_set_flag(cv_free, tla.pipes.VECTOR)   # release the slot now (ubt is private)
             if tla.const_expr(KG > 1):
                 _ks_reduce(ubt_flat, tilegm, t64, nt64, row0, rs, hb, re, f_m2v_r, f_v2m_r, ubr_flat, RC, BMX, KG)
             if i > 0:
@@ -2071,8 +2071,8 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
             # ---- deferred consumed group (processed last so that the peer's pass overlaps this half's own
             #      groups).  AIV1: symmetric rendezvous with AIV0 (which sets on MTE3 after its publish).
             if (k == 1) and (mid == 1):
-                tla.cross_core_set_flag(xs01, tla.arch.MTE2)
-                tla.cross_core_wait_flag(xs01, tla.arch.MTE2)
+                tla.cross_core_set_flag(xs01, tla.pipes.MTE2)
+                tla.cross_core_wait_flag(xs01, tla.pipes.MTE2)
             if pendx == 1:
                 # cross-block straddle group: publish this half's unnormalised tail state into the tile's
                 # tail slot (the owner of the tile finalises the row after the grid barrier with the head state)
@@ -2124,8 +2124,8 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
                     tla.wait_flag(f_m3v_w)
                     _publish(ubw, flags.ptr + (pb * NT + nt).to(tla.Int64) * FW64, seq, f_v3_w, f_m3v_w)
             if (k == 0) and (mid == 1):
-                tla.cross_core_set_flag(xs01, tla.arch.MTE3)   # after all publishes of this N tile
-                tla.cross_core_wait_flag(xs01, tla.arch.MTE3)
+                tla.cross_core_set_flag(xs01, tla.pipes.MTE3)   # after all publishes of this N tile
+                tla.cross_core_wait_flag(xs01, tla.pipes.MTE3)
             # ---- residual ordering: a half that writes cache rows of a segment whose first group
             #      reads history must wait for the finalizer of that group (sequence flag), unless
             #      it is the head half (own read, f_m23_h) or the finalizer itself (f_v3_c)
@@ -2204,7 +2204,7 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
                 # release the UB half: after the MTE3 reads (the VECTOR reads are ordered on the VECTOR pipe)
                 tla.set_flag(f_m3v_t)      # MTE3
                 tla.wait_flag(f_m3v_t)     # VECTOR
-                tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)   # -> the cube may fixpipe the next item
+                tla.cross_core_set_flag(cv_free, tla.pipes.VECTOR)   # -> the cube may fixpipe the next item
             tla.set_flag(f_v3_p)          # VECTOR: ubp rows of this N tile are complete
             tla.wait_flag(f_v3_p)         # MTE3
             if n_loc > 0:                      # the last (partial) ubp chunk -> pchg rows [dst0, dst0 + n_loc)
@@ -2285,8 +2285,8 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
         # ---- grid barrier: all AIVs rendezvous once (mode-0 FFTS flag; set on MTE3 so every AIV's publishes
         #      precede it, wait on MTE2 so the deferred reads follow it) -> block-boundary states are visible
         tla.pipe_barrier(tla.pipes.ALL)
-        tla.cross_core_set_flag(gbar, tla.arch.MTE3)
-        tla.cross_core_wait_flag(gbar, tla.arch.MTE2)
+        tla.cross_core_set_flag(gbar, tla.pipes.MTE3)
+        tla.cross_core_wait_flag(gbar, tla.pipes.MTE2)
         if tla.const_expr(COPOOL):
             # R41: pooled rows i % 4 == nt of this AIV's share, from the four N tiles' pchg rows
             if gam_done == 0:
@@ -2420,13 +2420,13 @@ def sp_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tens
     io = meta[o_ioff + bid]
     nI = meta[o_ioff + bid + 1] - io
     # ------------------------------------------------------------------ cube (GM route for every item)
-    l1a_dr = (tla.flag("l1a0_dr", tla.arch.MTE2, tla.arch.MTE1), tla.flag("l1a1_dr", tla.arch.MTE2, tla.arch.MTE1))
-    l1b_dr = (tla.flag("l1b0_dr", tla.arch.MTE2, tla.arch.MTE1), tla.flag("l1b1_dr", tla.arch.MTE2, tla.arch.MTE1))
-    l1a_av = (tla.flag("l1a0_av", tla.arch.MTE1, tla.arch.MTE2), tla.flag("l1a1_av", tla.arch.MTE1, tla.arch.MTE2))
-    l1b_av = (tla.flag("l1b0_av", tla.arch.MTE1, tla.arch.MTE2), tla.flag("l1b1_av", tla.arch.MTE1, tla.arch.MTE2))
-    l0a_av = (tla.flag("l0a0_av", tla.arch.CUBE, tla.arch.MTE1), tla.flag("l0a1_av", tla.arch.CUBE, tla.arch.MTE1))
-    l0b_av = (tla.flag("l0b0_av", tla.arch.CUBE, tla.arch.MTE1), tla.flag("l0b1_av", tla.arch.CUBE, tla.arch.MTE1))
-    l0_ab_dr = tla.flag("l0_ab_dr", tla.arch.MTE1, tla.arch.CUBE)
+    l1a_dr = (tla.flag("l1a0_dr", tla.pipes.MTE2, tla.pipes.MTE1), tla.flag("l1a1_dr", tla.pipes.MTE2, tla.pipes.MTE1))
+    l1b_dr = (tla.flag("l1b0_dr", tla.pipes.MTE2, tla.pipes.MTE1), tla.flag("l1b1_dr", tla.pipes.MTE2, tla.pipes.MTE1))
+    l1a_av = (tla.flag("l1a0_av", tla.pipes.MTE1, tla.pipes.MTE2), tla.flag("l1a1_av", tla.pipes.MTE1, tla.pipes.MTE2))
+    l1b_av = (tla.flag("l1b0_av", tla.pipes.MTE1, tla.pipes.MTE2), tla.flag("l1b1_av", tla.pipes.MTE1, tla.pipes.MTE2))
+    l0a_av = (tla.flag("l0a0_av", tla.pipes.CUBE, tla.pipes.MTE1), tla.flag("l0a1_av", tla.pipes.CUBE, tla.pipes.MTE1))
+    l0b_av = (tla.flag("l0b0_av", tla.pipes.CUBE, tla.pipes.MTE1), tla.flag("l0b1_av", tla.pipes.CUBE, tla.pipes.MTE1))
+    l0_ab_dr = tla.flag("l0_ab_dr", tla.pipes.MTE1, tla.pipes.CUBE)
     cv_ready = tla.cross_flag("cv_ready", mode=2)   # cube -> both AIVs: the N tile is in the GM slot
     cv_free = tla.cross_flag("cv_free", mode=2)     # both AIVs -> cube: the destination may be overwritten
     gbar = tla.cross_flag("g_bar", mode=0)          # grid barrier (FFTS SyncAll over all AIVs)
@@ -2464,7 +2464,7 @@ def sp_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tens
             # (MTE2) must follow their release.  This is the only cv_free wait of the staged protocol (every GM
             # slot is written once), balanced by the AIVs' single post-barrier release.
             if nI >= 1:                        # (empty blocks: their AIVs release nothing)
-                tla.cross_core_wait_flag(cv_free, tla.arch.MTE2)
+                tla.cross_core_wait_flag(cv_free, tla.pipes.MTE2)
         for i in tla.range(0, nI):
             t = meta[o_it + io + i]
             nt = meta[o_int + io + i]
@@ -2568,35 +2568,35 @@ def sp_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tens
             # Staged: no slot wait -- the SP protocol writes every slot once, so the pre-loop wait above is the
             # only cv_free consumption (one pair of sets per block: the AIVs' post-barrier release)
             if tla.const_expr(not STAGED):
-                tla.cross_core_wait_flag(cv_free, tla.arch.FIX)
+                tla.cross_core_wait_flag(cv_free, tla.pipes.FIX)
             # N split: the [BMX, BNX] block goes to column offset ins * BNX of slot nt (row stride BN): the AIVs
             # read whole [ntok, BN] rows of the slot after the grid barrier, unchanged
             dst = tla.make_tensor(tilegm.ptr + n64 * tla.Int64(BMX * BN) + ins.to(tla.Int64) * tla.Int64(BNX),
                                   _lay2(BMX, BNX, BN))
             tla.copy(dst, l0_c, tla.params.CopyL0C2DstParams(unit_flag=0b11))
-            tla.cross_core_set_flag(cv_ready, tla.arch.FIX)
+            tla.cross_core_set_flag(cv_ready, tla.pipes.FIX)
         if tla.const_expr(not STAGED):
             if nI >= 1:
-                tla.cross_core_wait_flag(cv_free, tla.arch.FIX)  # consumes the AIVs' release: all flags clear at exit
+                tla.cross_core_wait_flag(cv_free, tla.pipes.FIX)  # consumes the AIVs' release: all flags clear at exit
         tla.pipe_barrier(tla.pipes.ALL)
     # ------------------------------------------------------------------ vector (segment-parallel)
-    f_m2v_t = tla.flag("f_m2v_t", tla.arch.MTE2, tla.arch.VECTOR)      # ubt (token rows) loaded
-    f_v2m_t = tla.flag("f_v2m_t", tla.arch.VECTOR, tla.arch.MTE2)      # SIMD done reading ubt -> next load
-    f_m23_t = tla.flag("f_m23_t", tla.arch.MTE2, tla.arch.MTE3)        # ubt loaded -> the cache write may read it
-    f_m32_t = tla.flag("f_m32_t", tla.arch.MTE3, tla.arch.MTE2)        # MTE3 done reading ubt -> next load
-    f_v23_t = tla.flag("f_v23_t", tla.arch.VECTOR, tla.arch.MTE3)      # SIMD done reading ubt -> cache write
-    f_m2v_h = tla.flag("f_m2v_h", tla.arch.MTE2, tla.arch.VECTOR)      # ubh (history) loaded
-    f_v2m_h = tla.flag("f_v2m_h", tla.arch.VECTOR, tla.arch.MTE2)      # ubh consumed -> next load
-    f_m2v_h2 = tla.flag("f_m2v_h2", tla.arch.MTE2, tla.arch.VECTOR)    # R18: ubt as history buffer loaded
-    f_v2m_h2 = tla.flag("f_v2m_h2", tla.arch.VECTOR, tla.arch.MTE2)    # R18: ubt history chunk consumed
-    f_m2v_t1 = tla.flag("f_m2v_t1", tla.arch.MTE2, tla.arch.VECTOR)    # R29: plain-path half 1 (ubt rows [64, 128)) loaded
-    f_v2m_t1 = tla.flag("f_v2m_t1", tla.arch.VECTOR, tla.arch.MTE2)    # R29: half 1 consumed -> next load
-    f_m23_h = tla.flag("f_m23_h", tla.arch.MTE2, tla.arch.MTE3)        # all history reads done -> tail cache write
-    f_v3_o = tla.flag("f_v3_o", tla.arch.VECTOR, tla.arch.MTE3)        # ubo rows filled
-    f_m3v_o = tla.flag("f_m3v_o", tla.arch.MTE3, tla.arch.VECTOR)      # ubo drained
-    f_m2v_g = tla.flag("f_m2v_g", tla.arch.MTE2, tla.arch.VECTOR)      # gamma loaded
-    f_s23 = tla.flag("f_s23", tla.arch.MTE2, tla.arch.MTE3)            # staging: one x row in UB
-    f_s32 = tla.flag("f_s32", tla.arch.MTE3, tla.arch.MTE2)            # staging: the row is in the scratch
+    f_m2v_t = tla.flag("f_m2v_t", tla.pipes.MTE2, tla.pipes.VECTOR)      # ubt (token rows) loaded
+    f_v2m_t = tla.flag("f_v2m_t", tla.pipes.VECTOR, tla.pipes.MTE2)      # SIMD done reading ubt -> next load
+    f_m23_t = tla.flag("f_m23_t", tla.pipes.MTE2, tla.pipes.MTE3)        # ubt loaded -> the cache write may read it
+    f_m32_t = tla.flag("f_m32_t", tla.pipes.MTE3, tla.pipes.MTE2)        # MTE3 done reading ubt -> next load
+    f_v23_t = tla.flag("f_v23_t", tla.pipes.VECTOR, tla.pipes.MTE3)      # SIMD done reading ubt -> cache write
+    f_m2v_h = tla.flag("f_m2v_h", tla.pipes.MTE2, tla.pipes.VECTOR)      # ubh (history) loaded
+    f_v2m_h = tla.flag("f_v2m_h", tla.pipes.VECTOR, tla.pipes.MTE2)      # ubh consumed -> next load
+    f_m2v_h2 = tla.flag("f_m2v_h2", tla.pipes.MTE2, tla.pipes.VECTOR)    # R18: ubt as history buffer loaded
+    f_v2m_h2 = tla.flag("f_v2m_h2", tla.pipes.VECTOR, tla.pipes.MTE2)    # R18: ubt history chunk consumed
+    f_m2v_t1 = tla.flag("f_m2v_t1", tla.pipes.MTE2, tla.pipes.VECTOR)    # R29: plain-path half 1 (ubt rows [64, 128)) loaded
+    f_v2m_t1 = tla.flag("f_v2m_t1", tla.pipes.VECTOR, tla.pipes.MTE2)    # R29: half 1 consumed -> next load
+    f_m23_h = tla.flag("f_m23_h", tla.pipes.MTE2, tla.pipes.MTE3)        # all history reads done -> tail cache write
+    f_v3_o = tla.flag("f_v3_o", tla.pipes.VECTOR, tla.pipes.MTE3)        # ubo rows filled
+    f_m3v_o = tla.flag("f_m3v_o", tla.pipes.MTE3, tla.pipes.VECTOR)      # ubo drained
+    f_m2v_g = tla.flag("f_m2v_g", tla.pipes.MTE2, tla.pipes.VECTOR)      # gamma loaded
+    f_s23 = tla.flag("f_s23", tla.pipes.MTE2, tla.pipes.MTE3)            # staging: one x row in UB
+    f_s32 = tla.flag("f_s32", tla.pipes.MTE3, tla.pipes.MTE2)            # staging: the row is in the scratch
     ubrow = tla.make_tensor(tla.allocate(HIDDEN, dtype16, tla.AddressSpace.ub, 512), _lay(HIDDEN))
     ubh_ptr = tla.allocate(HIST * BN, tla.Float32, tla.AddressSpace.ub, 256)
     ubh_flat = tla.make_tensor(ubh_ptr, _lay(HIST * BN))
@@ -2646,13 +2646,13 @@ def sp_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tens
             # grid barrier #1: every x row is in the scratch (the cube blocks read all rows).  The release
             # follows on MTE2 (ordered after the barrier wait); the cube's first A load waits for it.
             tla.pipe_barrier(tla.pipes.ALL)
-            tla.cross_core_set_flag(gbar, tla.arch.MTE3)
-            tla.cross_core_wait_flag(gbar, tla.arch.MTE2)
+            tla.cross_core_set_flag(gbar, tla.pipes.MTE3)
+            tla.cross_core_wait_flag(gbar, tla.pipes.MTE2)
             if nIv >= 1:
-                tla.cross_core_set_flag(cv_free, tla.arch.MTE2)   # consumed by the cube's MTE2 wait
+                tla.cross_core_set_flag(cv_free, tla.pipes.MTE2)   # consumed by the cube's MTE2 wait
         if tla.const_expr(not STAGED):
             if nIv >= 1:
-                tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)   # the GM slot is free: opens the hand-off
+                tla.cross_core_set_flag(cv_free, tla.pipes.VECTOR)   # the GM slot is free: opens the hand-off
         tla.copy(ubg, _flat(gamma.ptr, HEAD))
         tla.set_flag(f_m2v_g)
         gam_done = tla.as_numeric(0)
@@ -2670,14 +2670,14 @@ def sp_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tens
         # cube hand-off: the N tile(s) of this block are in GM.  (After the prologue: a block with several items waits
         # for the second release -- only NB < 4 NS plans, no customer plan; every customer plan has one item per block.)
         for i in tla.range(0, nIv):
-            tla.cross_core_wait_flag(cv_ready, tla.arch.VECTOR)  # the N tile is in GM slot nt
+            tla.cross_core_wait_flag(cv_ready, tla.pipes.VECTOR)  # the N tile is in GM slot nt
             if tla.const_expr(not STAGED):
-                tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)    # release (read by every AIV after the barrier)
+                tla.cross_core_set_flag(cv_free, tla.pipes.VECTOR)    # release (read by every AIV after the barrier)
         # ---- grid barrier: every AIV rendezvous once the four N tiles are in GM (mode-0 FFTS flag; set on MTE3
         #      so every AIV's earlier stores precede it, wait on MTE2 so the tilegm reads follow it)
         tla.pipe_barrier(tla.pipes.ALL)
-        tla.cross_core_set_flag(gbar, tla.arch.MTE3)
-        tla.cross_core_wait_flag(gbar, tla.arch.MTE2)
+        tla.cross_core_set_flag(gbar, tla.pipes.MTE3)
+        tla.cross_core_wait_flag(gbar, tla.pipes.MTE2)
         tws = meta[o_tws]                   # window start of the single tile: tilegm row r <-> global row tws + r
         tws64 = tws.to(tla.Int64)
         # names (re)assigned inside the loops (DSL rule: initialise before a dynamic loop)
