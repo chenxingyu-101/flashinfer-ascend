@@ -1,0 +1,112 @@
+# MegaCompressor
+
+基于 CATLASS DSL 的单 MIX kernel 融合算子。一次 launch 完成 `x @ wkv^T` / `x @ wgate^T` 双投影、按 `cmp_ratio` 分组的 softmax 加权 pooling、RMSNorm，并把每个 segment 末尾的投影行原地写回分页 `state_cache`。
+
+## 产品支持情况
+
+| 产品 | 是否支持 |
+| --- | :---: |
+| Ascend950 系列 | √ |
+| Atlas A3 系列产品 | × |
+| Atlas A2 系列产品 | × |
+
+## 接口
+
+```python
+import torch
+import torch_npu  # noqa: F401
+import flashinfer
+
+cmp_kv = flashinfer.mega_compressor(
+    x, wkv, wgate, state_cache, cmp_ratio, norm_w,
+    state_block_table=None, cu_seqlens=None, seqused=None,
+    start_pos=None, num_cores=None,
+)
+```
+
+TH（packed，`x` 为 2-D、`cu_seqlens` 必传）：
+
+```python
+cmp_kv = flashinfer.mega_compressor(
+    x, wkv, wgate, state_cache, 2, norm_w,
+    state_block_table=torch.zeros((1,), dtype=torch.int32, device="npu"),
+    cu_seqlens=torch.tensor([0, T], dtype=torch.int32, device="npu"),
+    seqused=torch.full((1,), T, dtype=torch.int32, device="npu"),
+    start_pos=torch.zeros((1,), dtype=torch.int32, device="npu"),
+)
+```
+
+## 形状与约束
+
+- 固定维度：
+
+  - `HIDDEN = 5120`
+  - `D = 512`（kv / score 各 512 列，cache 行宽 `ROW = 1024`）
+
+- `x`：`[T, 5120]`（packed）或 `[B, S, 5120]`（BSH）
+- `cmp_ratio ∈ [2, 128]`
+- `T` / 输出组数 `G ∈ [1, 65536]`，`BLK ∈ [1, 65536]`，`SLC ∈ [1, 4096]`
+- 仅支持 ND 物理布局
+- `state_cache` 按 `state_block_table[b]` 指定的 block、`pos % SLC` 原地更新，属调用的副作用，不是返回值
+
+## 功能说明
+
+伪代码如下：
+
+```text
+mega_compressor(x, wkv, wgate, state_cache, cmp_ratio, norm_w,
+                state_block_table, cu_seqlens, seqused, start_pos, num_cores):
+    kv    = x @ wkv^T
+    score = x @ wgate^T
+
+    for 每个 segment 的每个完整 cmp_ratio 分组:
+        if 分组头位于 segment 起点之前:      # ratio 不整除 start_pos 时
+            分组头的 kv / score 从 state_cache 读取
+        pooled = sum(softmax(score) * kv)
+
+    out = rmsnorm(pooled, norm_w)
+
+    # 每个 segment 末尾 SLC 行 projection 原地写回 ring cache
+    state_cache[blk, pos % SLC] = [kv | score]
+
+    return out
+```
+
+- 未被完整分组覆盖的输出行为 0
+- `seqused` 限制每个 segment 的有效 token 数；`start_pos` 给出 ring 位置，`start_pos % cmp_ratio != 0` 时会读取上一 token 的历史行
+
+## 参数说明
+
+### 输入
+
+| 参数 | 形状 | 数据类型 | 格式 | 说明 |
+| --- | --- | --- | :---: | --- |
+| `x` | `[T, 5120]` 或 `[B, S, 5120]` | BF16 | ND | packed / BSH 输入 |
+| `wkv` | `[512, 5120]` | BF16 | ND | KV 投影权重 |
+| `wgate` | `[512, 5120]` | BF16 | ND | score 投影权重 |
+| `state_cache` | `[BLK, SLC, 1024]` | FP32 | ND | 分页 ring cache，kv 在列 `[0, 512)`、score 在列 `[512, 1024)` |
+| `norm_w` | `[512]` | BF16 | ND | RMSNorm affine weight |
+| `state_block_table` | `[B]` | INT32 | ND | 可选；缺省为单位映射 |
+| `cu_seqlens` | `[B + 1]` | INT32 | ND | TH 必传，首项为 0、末项为 T |
+| `seqused` | `[B]` | INT32 | ND | 可选；缺省为整段全有效 |
+| `start_pos` | `[B]` | INT32 | ND | 可选；缺省为 0 |
+
+### 输出
+
+| 参数 | 形状 | 数据类型 | 格式 | 说明 |
+| --- | --- | --- | :---: | --- |
+| `cmp_kv` | TH：`[min(T, T // cmp_ratio + B), 512]`；BSH：`[B, ceil(S / cmp_ratio), 512]` | BF16 | ND | pooling + RMSNorm 结果，未覆盖的行置 0 |
+
+### 属性
+
+| 属性 | 类型 | 默认值 | 约束 |
+| --- | --- | --- | --- |
+| `cmp_ratio` | int | - | `2 ≤ cmp_ratio ≤ 128` |
+| `num_cores` | int? | `None` | 调度提示，不影响结果；缺省用当前设备的 cube 核数 |
+
+## 实现说明
+
+- 单个 MIX kernel（`block_num = min(num_cores, cube 核数)`），cube 负责双投影 GEMM，AIV 负责 pooling / RMSNorm / cache 写回
+- 核数不足时按 `KG = NB // (4 · MT)` 把每个 N tile 切成 KG 个 K 片，一片一 block；fp32 partial 写 GM，`kg == 0` 的 owner 在 UB 内按片求和，不使用 atomic
+- 向量段由全部 `2 · NB` 个 AIV 共同承担（token 行、分组、pchg、零行按份额划分），RMSNorm 按 segment 批处理
+- `KG == 1` 与 segment-parallel 路径保持原有实现，编译产物与基线逐条一致
