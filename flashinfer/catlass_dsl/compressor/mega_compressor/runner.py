@@ -7,9 +7,9 @@ class CatlassDslMegaCompressorRunner:
     def __init__(self, _descriptor):
         pass
 
-    def __call__(self, x, wkv, wgate, state_cache, norm_w, state_block_table=None,
+    def __call__(self, x, w_kv, w_gate, state_cache, norm_weight_cmpkv, state_block_table=None,
                  cu_seqlens=None, seqused=None, start_pos=None, output=None,
-                 *, cmp_ratio=2, num_cores=None, eps=None):
+                 *, cmp_ratio=2, eps=None):
         import torch
 
         # Imported here, not at module scope: metadata-only discovery must not pull
@@ -35,8 +35,8 @@ class CatlassDslMegaCompressorRunner:
             return
         with torch.npu.device(x.device):
             plan = kernels._plan(x, state_cache, cmp_ratio, state_block_table,
-                                 cu_seqlens, seqused, start_pos, num_cores)
+                                 cu_seqlens, seqused, start_pos)
             # eps (V4.1) is a runtime kernel scalar: it rides in the launch payload
             # (``_desc`` -> scalars -> ``_launch``), not in the metadata plan.
             kernels._launch(
-                kernels._desc(x, wkv, wgate, state_cache, norm_w, output, plan, eps=eps))
+                kernels._desc(x, w_kv, w_gate, state_cache, norm_weight_cmpkv, output, plan, eps=eps))

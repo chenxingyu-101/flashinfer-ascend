@@ -12,7 +12,7 @@ binding (``_desc``) and the steady-state launcher (``_launch``); the runner in
 
 Kernel layout (one mixed kernel, ``block_num = NB <= 28`` AI cores):
   cube  : flag-synced [256, 256, 128] / L0 [256, 256, 32] GEMM
-          x[T, 5120] @ [wkv^T | wgate^T] with the raw BF16 weights read in place
+          x[T, 5120] @ [w_kv^T | w_gate^T] with the raw BF16 weights read in place
           as column-major [K, 128] tiles per N tile (no host repack, no resident
           copy).  Work items are (M tile, N tile) cells dealt round-robin to the
           blocks so the four N tiles of one M tile run on four blocks and share
@@ -196,7 +196,7 @@ def _bind_ptr(data_ptr, dtype, shape, strides, dynamic, device_index):
 
 
 def _gamma_f32(t, device_index):
-    """FP32 contiguous copy of norm_w (bf16 -> fp32 is exact), cached per source tensor identity."""
+    """FP32 contiguous copy of norm_weight_cmpkv (bf16 -> fp32 is exact), cached per source tensor identity."""
     try:
         version = t._version
     except RuntimeError:
@@ -1314,7 +1314,7 @@ def _copool_norm(ubg, ubn, ubo, out, pchg, meta, B, nt, a, A, prowg, R, eps,
 # kernel
 # ---------------------------------------------------------------------------
 @tla.kernel
-def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tensor, out: tla.Tensor, tilegm: tla.Tensor,
+def fused_kernel(x: tla.Tensor, w_kv: tla.Tensor, w_gate: tla.Tensor, state: tla.Tensor, out: tla.Tensor, tilegm: tla.Tensor,
                  flags: tla.Tensor, pflg: tla.Tensor, stg: tla.Tensor, pchg: tla.Tensor, meta: tla.Tensor, tbl: tla.Tensor,
                  gamma: tla.Tensor,
                  T: tla.Int32, MT: tla.Int32, B: tla.Int32, cs: tla.Int32,
@@ -1389,7 +1389,7 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
     like_c = tla.make_tensor(x.ptr, _lay2(BMX, BN, BN))
     ubt_ptr = tla.allocate(HPR * BN, tla.Float32, tla.AddressSpace.ub, 256)   # Fixpipe SPLIT_M target (128 KB per AIV)
     ubt_full = tla.make_tensor(ubt_ptr, _lay2(BMX, BN, BN))   # cube view: rows [0, 128) -> AIV0 UB, [128, 256) -> AIV1 UB
-    # R26: the raw weights wkv / wgate [N, K] row-major are read in place.  The GM tile of heads [128 nt, 128 nt + 128)
+    # R26: the raw weights w_kv / w_gate [N, K] row-major are read in place.  The GM tile of heads [128 nt, 128 nt + 128)
     # and columns [k64 * BK, +BK) is row-major [128, BK] (stride (HIDDEN, 1)): MTE2 GM RowMajor -> L1 zN with whole
     # 256 B rows; the zN bytes of the [heads, k] tile ARE the nZ layout of the [k, heads] view (probe MODE 6,
     # evidence/rounds/l0b_probe.log), so the L1 buffer is re-tagged nZ [BK, 128] for the k_l0 tile_views -> L0B nZ.
@@ -1400,7 +1400,7 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
     # 0 / BK0 * HPR do not make up the [BK0, 256] operand: l0b_probe.log MODE 1 / 3.)
     row_w = tla.make_layout(tla.make_shape(HPR, BK), tla.make_stride(HIDDEN, 1))        # raw weight tile [heads, k]
     nz_w = tla.make_layout_with_tag((BK, HPR), dtype16, tla.arch.nZ)                     # the same bytes, [k, heads] view
-    like_b = tla.make_tensor(wgate.ptr, tla.make_layout(tla.make_shape(BK0X, BN), tla.make_stride(1, HIDDEN), layoutTag=tla.arch.ColumnMajor))
+    like_b = tla.make_tensor(w_gate.ptr, tla.make_layout(tla.make_shape(BK0X, BN), tla.make_stride(1, HIDDEN), layoutTag=tla.arch.ColumnMajor))
     k_l1_count = HIDDEN // BK
     k_l0_count = BK // BK0
     with tla.cube():
@@ -1430,8 +1430,8 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
                 for k_l1 in tla.range(0, k_l1_count):
                     k64 = tla.Int64(k_l1)
                     gm_a = tla.make_tensor(x.ptr + m64 * K64 + k64 * BK64, _lay2(BMX, BK, HIDDEN))
-                    gm_kv = tla.make_tensor(wkv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
-                    gm_g = tla.make_tensor(wgate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
+                    gm_kv = tla.make_tensor(w_kv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
+                    gm_g = tla.make_tensor(w_gate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
                     l1_a = tla.make_tensor_like(l1a_ptr[0] if l1_buf == 0 else l1a_ptr[1], gm_a)
                     l1_kv_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_kv)        # zN [128, BK] copy destination
                     l1_g_ld = tla.make_tensor_like(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], gm_g)
@@ -1517,8 +1517,8 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
                 for k_l1 in tla.range(l1_0, l1_1):
                     k64 = tla.Int64(k_l1)
                     gm_a = tla.make_tensor(xa + m64 * K64 + k64 * BK64, _lay2(rows_a, BK, HIDDEN))
-                    gm_kv = tla.make_tensor(wkv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
-                    gm_g = tla.make_tensor(wgate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
+                    gm_kv = tla.make_tensor(w_kv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
+                    gm_g = tla.make_tensor(w_gate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
                     l1_a = tla.make_tensor_like(l1a_ptr[0] if l1_buf == 0 else l1a_ptr[1], gm_a_full)
                     l1_kv_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_kv)        # zN [128, BK] copy destination
                     l1_g_ld = tla.make_tensor_like(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], gm_g)
@@ -2377,7 +2377,7 @@ def _prologue_s(meta, tbl, o_sord, B, aid, NA, p, state, cs, cs64, R, R64, HIST,
 
 
 @tla.kernel
-def sp_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tensor, out: tla.Tensor, tilegm: tla.Tensor,
+def sp_kernel(x: tla.Tensor, w_kv: tla.Tensor, w_gate: tla.Tensor, state: tla.Tensor, out: tla.Tensor, tilegm: tla.Tensor,
               tbl: tla.Tensor, meta: tla.Tensor, gamma: tla.Tensor, xr: tla.Tensor,
               T: tla.Int32, B: tla.Int32, cs: tla.Int32,
               out_rows: tla.Int32, R: tla.Int32, eps: tla.Float32,
@@ -2440,7 +2440,7 @@ def sp_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tens
                    tla.allocate(BK * HPR, dtype16, tla.AddressSpace.l1, 512), tla.allocate(BK * HPR, dtype16, tla.AddressSpace.l1, 512))
         row_w = tla.make_layout(tla.make_shape(HPR, BK), tla.make_stride(HIDDEN, 1))       # raw weight tile [heads, k]
         nz_w = tla.make_layout_with_tag((BK, HPR), dtype16, tla.arch.nZ)                     # the same bytes, [k, heads] view
-        like_b = tla.make_tensor(wgate.ptr, tla.make_layout(tla.make_shape(BK0S, BN), tla.make_stride(1, HIDDEN), layoutTag=tla.arch.ColumnMajor))   # [BK0S, 256] nZ template: kv columns [0, 128) | gate [128, 256)
+        like_b = tla.make_tensor(w_gate.ptr, tla.make_layout(tla.make_shape(BK0S, BN), tla.make_stride(1, HIDDEN), layoutTag=tla.arch.ColumnMajor))   # [BK0S, 256] nZ template: kv columns [0, 128) | gate [128, 256)
     else:
         l1b_ptr = (tla.allocate(BK * BNX, dtype16, tla.AddressSpace.l1, 512), tla.allocate(BK * BNX, dtype16, tla.AddressSpace.l1, 512))
         row_w = tla.make_layout(tla.make_shape(BNX, BK), tla.make_stride(HIDDEN, 1))
@@ -2481,15 +2481,15 @@ def sp_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.Tens
                 gm_a = tla.make_tensor(x.ptr + m64 * K64 + k64 * BK64, _lay2(BMX, BK, HIDDEN))
                 l1_a = tla.make_tensor_like(l1a_ptr[0] if l1_buf == 0 else l1a_ptr[1], gm_a)
                 if tla.const_expr(NS == 1):
-                    gm_kv = tla.make_tensor(wkv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
-                    gm_g = tla.make_tensor(wgate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
+                    gm_kv = tla.make_tensor(w_kv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
+                    gm_g = tla.make_tensor(w_gate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
                     l1_kv_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_kv)        # zN [128, BK] copy destination
                     l1_g_ld = tla.make_tensor_like(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], gm_g)
                     l1_kv = tla.make_tensor(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], nz_w)                 # nZ [BK, 128] view (same bytes)
                     l1_g = tla.make_tensor(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], nz_w)
                 else:
                     kv = cc64 < HPR64                                       # R26: the whole item comes from kv or from gate
-                    src_ptr = wkv.ptr if kv else wgate.ptr
+                    src_ptr = w_kv.ptr if kv else w_gate.ptr
                     h64 = c64 - n64 * HPR64 if kv else c64 - n64 * HPR64 - HPR64   # kv head 128 nt + cc / gate head 128 nt + cc - 128
                     gm_b = tla.make_tensor(src_ptr + h64 * K64 + k64 * BK64, row_w)
                     l1_b_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_b)         # zN [BNX, BK] copy destination
@@ -3042,8 +3042,8 @@ def _tile_table(T, base, seg_len, used, start, ratio, NB, clamp=True, bm=BM, ns=
     schedule lost (tools/experiment_matmul_schedule.py).  The four blocks of a tile each RMSNorm the pooled rows
     i % 4 == nt of both halves (after polling the other three N tiles' pchg flags); the block computing
     (t, 0) also finalises the tile's cross-tile straddle row after the barrier.
-    num_cores is a scheduling hint only: the four N tiles of an M tile must sit on four distinct blocks, so a
-    hint below 4 is rounded up to 4 (results do not depend on it).  Returns per tile: tws, ts, te, the per-block
+    The plan is bound by the device's cube core count: the four N tiles of an M tile must sit on four
+    distinct blocks, so NB is never below 4.  Returns per tile: tws, ts, te, the per-block
     work lists (ioff / it / int) and the first nominally-overlapping segment index per (tile, half).
 
     R40 K split (kg > 1, the core-starved fused path only): every N tile of every M tile becomes kg work items
@@ -3211,7 +3211,7 @@ def _host_plan(T, B, seg_row_base, seg_len, used_lens, start_list, ratio, slots,
     # segments x 1 N tile; the segment-parallel kernel handles B / (2 NB) segments x 4 N tiles -- fewer N-tile units
     # iff NB > 8, but every unit of the half-parallel path costs a residual-flag round trip per segment plus a pchg
     # publish / poll per pooled row (the four N tiles of a row live on four blocks), so with B >> NB the
-    # segment-parallel kernel also wins for NB <= 8 (R8: the num_cores <= 8 customer cases, T = 96, B = 96).
+    # segment-parallel kernel also wins for NB <= 8 (R8: the small-core customer cases, T = 96, B = 96).
     NB_sp = max(4, min(NB_req, B))
     sp = bool(allow_sp and MT == 1 and B >= NB_sp)
     # SP cube M-tile height (see sp_kernel): the window [T - bmx, T) covers T with at most 31 pad rows
@@ -3295,12 +3295,12 @@ def _workspace(device_index, NB, MT, B, prowg, sp_only=False, kg=1, bmx=BM):
 # host launch plan
 # ===========================================================================
 def _plan(x, state_cache, cmp_ratio, state_block_table, cu_seqlens, seqused,
-          start_pos, num_cores):
+          start_pos):
     """Metadata-derived launch plan, cached per metadata key.
 
     Everything computed here depends on shapes, segment lengths, start
-    positions, the block table, the ratio, the cache geometry and the
-    scheduling hint -- nothing on tensor data -- so repeated calls with the same
+    positions, the block table, the ratio, the cache geometry and the device's
+    cube core count -- nothing on tensor data -- so repeated calls with the same
     metadata reuse the plan (and the int32 metadata upload it owns).
     """
     if len(x.shape) != 2:
@@ -3317,10 +3317,10 @@ def _plan(x, state_cache, cmp_ratio, state_block_table, cu_seqlens, seqused,
     table_dev, table_ent = _table_dev(state_block_table, B, device_index)
     slots = int(state_cache.shape[1])
     cube_cores, _vec_cores = _core_nums(device_index)
-    NB_req = min(int(num_cores), cube_cores) if num_cores else cube_cores
+    NB_req = cube_cores      # scheduling always uses the current device cube cores
     # The key holds the raw control lists (None = the implicit default) and
     # (T, B), which fix the segment geometry.
-    key_meta = (device_index, T, B, ratio, slots, NB_req,
+    key_meta = (device_index, T, B, ratio, slots,
                 int(x.shape[-1]), int(state_cache.shape[0]),
                 cu_key, used_key, start_key,
                 b"D" if table_dev is not None else       # device table: read by the kernel
@@ -3356,7 +3356,7 @@ def _build_plan(key_meta, cu_list, used_src, start_src, T, B,
     return ent
 
 
-def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
+def _desc(x, w_kv, w_gate, state_cache, norm_weight_cmpkv, out, plan, eps=None):
     """Bind one launch: workspace, metadata/table uploads, tensor arguments and
     the exact pointers and int32 scalars the steady-state launcher patches.
     ``eps`` (V4.1): the RMSNorm eps, a runtime scalar of the kernel (``None`` keeps ``NORM_EPS``); it is
@@ -3382,10 +3382,10 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
         % (tuple(int(v) for v in out.shape), tuple(shape)))
     # The weights are read in place by the kernel ([HEAD, HIDDEN] row-major through
     # the data pointer; no repacked copy): a non-contiguous weight is made contiguous.
-    if not wkv.is_contiguous():
-        wkv = wkv.contiguous()
-    if not wgate.is_contiguous():
-        wgate = wgate.contiguous()
+    if not w_kv.is_contiguous():
+        w_kv = w_kv.contiguous()
+    if not w_gate.is_contiguous():
+        w_gate = w_gate.contiguous()
     if not x.is_contiguous():
         x = x.contiguous()
     x_ptr = x.data_ptr()
@@ -3408,7 +3408,7 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
         # non-contiguous cache would be reshaped into a copy (update lost) or indexed
         # as if contiguous (writes into rows the caller does not own).
         raise ValueError("state_cache must be contiguous")
-    gamma = _gamma_f32(norm_w, device_index)
+    gamma = _gamma_f32(norm_weight_cmpkv, device_index)
     meta_dev = ent[9]         # uploaded once per metadata key (it never changes for it)
     if meta_dev is None:
         meta_dev = ent[9] = _meta_upload(meta, x.device)
@@ -3436,7 +3436,7 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
         pdbm = 1 if ratio <= 32 else (2 if ratio <= 64 else 0)   # R29 plain-path double buffer
         ps = 4 if NB <= 8 else 2            # R33-04 prologue slots (12 / 6 segments per AIV)
         key = ("sp", NB, hist, staged, bmx, device_index, pdbm, 34, ps)
-        ptrs = (x_ptr, wkv.data_ptr(), wgate.data_ptr(), state_cache.data_ptr(),
+        ptrs = (x_ptr, w_kv.data_ptr(), w_gate.data_ptr(), state_cache.data_ptr(),
                 out.data_ptr(), tilegm.data_ptr(), table_dev.data_ptr(),
                 meta_dev.data_ptr(), gamma.data_ptr(),
                 xr_ptr if staged else x_ptr)
@@ -3445,7 +3445,7 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
         consts = (NB, hist, staged, bmx, ns, pdbm, ps)
     elif kg > 1:
         key = ("fused", NB, prow, hist, device_index, 5, kg, bmx, kstaged, copool)   # R40 K split / R41 co-pool
-        ptrs = (x_ptr, wkv.data_ptr(), wgate.data_ptr(), state_cache.data_ptr(),
+        ptrs = (x_ptr, w_kv.data_ptr(), w_gate.data_ptr(), state_cache.data_ptr(),
                 out.data_ptr(), tilegm.data_ptr(), flags.data_ptr(),
                 pflg.data_ptr(), stg.data_ptr(), pchg.data_ptr(),
                 meta_dev.data_ptr(), table_dev.data_ptr(), gamma.data_ptr())
@@ -3454,7 +3454,7 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
         consts = (NB, prow, hist, kg, bmx, kstaged, copool)
     else:
         key = ("fused", NB, prow, hist, device_index, 5)   # 5: debug switches removed
-        ptrs = (x_ptr, wkv.data_ptr(), wgate.data_ptr(), state_cache.data_ptr(),
+        ptrs = (x_ptr, w_kv.data_ptr(), w_gate.data_ptr(), state_cache.data_ptr(),
                 out.data_ptr(), tilegm.data_ptr(), flags.data_ptr(),
                 pflg.data_ptr(), stg.data_ptr(), pchg.data_ptr(),
                 meta_dev.data_ptr(), table_dev.data_ptr(), gamma.data_ptr())
@@ -3466,8 +3466,8 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
     # layouts: the ABI is then bare pointers (144 B payload) instead of dynamic
     # memref descriptors (1232 B), which is what keeps the acl launch in its fast path.
     x_t = _bind_ptr(x_ptr, torch.bfloat16, (BM, HIDDEN), (HIDDEN, 1), False, device_index)
-    wkv_t = _bind_ptr(wkv.data_ptr(), torch.bfloat16, (HEAD, HIDDEN), (HIDDEN, 1), False, device_index)
-    wgate_t = _bind_ptr(wgate.data_ptr(), torch.bfloat16, (HEAD, HIDDEN), (HIDDEN, 1), False, device_index)
+    w_kv_t = _bind_ptr(w_kv.data_ptr(), torch.bfloat16, (HEAD, HIDDEN), (HIDDEN, 1), False, device_index)
+    w_gate_t = _bind_ptr(w_gate.data_ptr(), torch.bfloat16, (HEAD, HIDDEN), (HIDDEN, 1), False, device_index)
     state_t = _bind_ptr(state_cache.data_ptr(), torch.float32, (1, ROW), (ROW, 1), False, device_index)
     out_t = _bind_ptr(out.data_ptr(), torch.bfloat16, (1, HEAD), (HEAD, 1), False, device_index)
     tilegm_t = _bind_ptr(tilegm.data_ptr(), torch.float32, (RING * BM, BN), (BN, 1), False, device_index)
@@ -3476,7 +3476,7 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
     gamma_t = _bind_ptr(gamma.data_ptr(), torch.float32, (HEAD,), (1,), False, device_index)
     if sp:
         xr_t = _bind_ptr(xr_ptr if staged else x_ptr, torch.bfloat16, (T * HIDDEN,), (1,), False, device_index)
-        args = (x_t, wkv_t, wgate_t, state_t, out_t, tilegm_t, tbl_t, meta_t,
+        args = (x_t, w_kv_t, w_gate_t, state_t, out_t, tilegm_t, tbl_t, meta_t,
                 gamma_t, xr_t,
                 tla.Int32(T), tla.Int32(B), tla.Int32(slots),
                 tla.Int32(out_rows), tla.Int32(ratio), tla.Float32(eps_v))
@@ -3485,7 +3485,7 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan, eps=None):
         pflg_t = _bind_ptr(pflg.data_ptr(), torch.int32, (1,), (1,), False, device_index)
         stg_t = _bind_ptr(stg.data_ptr(), torch.float32, (1,), (1,), False, device_index)
         pchg_t = _bind_ptr(pchg.data_ptr(), torch.float32, (1, HEAD), (HEAD, 1), False, device_index)
-        args = (x_t, wkv_t, wgate_t, state_t, out_t, tilegm_t, flags_t, pflg_t,
+        args = (x_t, w_kv_t, w_gate_t, state_t, out_t, tilegm_t, flags_t, pflg_t,
                 stg_t, pchg_t, meta_t, tbl_t, gamma_t,
                 tla.Int32(T), tla.Int32(MT), tla.Int32(B), tla.Int32(slots), tla.Int32(out_rows),
                 tla.Int32(ratio), tla.Int32(seq), tla.Int32(prowg), tla.Float32(eps_v))

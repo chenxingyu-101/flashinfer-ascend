@@ -3,7 +3,7 @@
 The oracle is a direct transcription of the Triton reference math
 (``references/triton_compressor.py``): BF16 projections accumulated in FP32,
 a softmax over the ``cmp_ratio`` rows of every complete group, BF16 rounding of
-the pooled row, RMSNorm with ``norm_w`` (eps ``1e-20`` unless the caller passes
+the pooled row, RMSNorm with ``norm_weight_cmpkv`` (eps ``1e-20`` unless the caller passes
 ``eps``) and the in-place ring update of ``state_cache``.  ``x`` is packed TH
 only (``[T, 5120]`` with ``cu_seqlens`` required; the BSH layout is not
 supported).  The output is token-aligned (V4.1): ``[T, 512]``, every complete
@@ -31,14 +31,14 @@ def _segments(cu_seqlens, batch):
     return cu[:batch], [cu[i + 1] - cu[i] for i in range(batch)]
 
 
-def _project(torch, rows, wkv, wgate):
+def _project(torch, rows, w_kv, w_gate):
     """[n, 5120] BF16 -> ([n, 512] kv, [n, 512] score) FP32, exactly as the kernels do."""
     xs = rows.to(torch.float32)
-    return (xs @ wkv.to(torch.float32).transpose(0, 1),
-            xs @ wgate.to(torch.float32).transpose(0, 1))
+    return (xs @ w_kv.to(torch.float32).transpose(0, 1),
+            xs @ w_gate.to(torch.float32).transpose(0, 1))
 
 
-def golden(torch, x, wkv, wgate, state_cache, cmp_ratio, norm_w,
+def golden(torch, x, w_kv, w_gate, state_cache, cmp_ratio, norm_weight_cmpkv,
            state_block_table=None, cu_seqlens=None, seqused=None, start_pos=None, eps=None):
     """Return ``(cmp_kv, cache_after)``; ``cache_after`` is a CPU FP32 copy.
     ``cmp_kv`` is token-aligned (V4.1): ``[T, 512]`` for the packed ``x``, the g-th complete group
@@ -51,8 +51,8 @@ def golden(torch, x, wkv, wgate, state_cache, cmp_ratio, norm_w,
     eps = RMSNORM_EPS if eps is None else float(eps)
     blocks, slots = int(state_cache.shape[0]), int(state_cache.shape[1])
     cache = state_cache.detach().to("cpu", torch.float32).clone()
-    wkv_c, wgate_c = wkv.detach().to("cpu"), wgate.detach().to("cpu")
-    norm_c = norm_w.detach().to("cpu", torch.float32)
+    w_kv_c, w_gate_c = w_kv.detach().to("cpu"), w_gate.detach().to("cpu")
+    norm_c = norm_weight_cmpkv.detach().to("cpu", torch.float32)
     used = ([int(v) for v in seqused] if seqused is not None else list(lengths))
     start = ([int(v) for v in start_pos] if start_pos is not None else [0] * batch)
     table = ([int(v) for v in state_block_table] if state_block_table is not None
@@ -61,7 +61,7 @@ def golden(torch, x, wkv, wgate, state_cache, cmp_ratio, norm_w,
     out = torch.zeros(int(host.shape[0]), HEAD, dtype=torch.bfloat16)
     for b in range(batch):
         rows = host[bases[b]:bases[b] + used[b]]
-        kv, score = _project(torch, rows, wkv_c, wgate_c)
+        kv, score = _project(torch, rows, w_kv_c, w_gate_c)
         first_group = start[b] // ratio
         residual = start[b] - first_group * ratio
         head = []
@@ -89,7 +89,7 @@ def golden(torch, x, wkv, wgate, state_cache, cmp_ratio, norm_w,
 
 def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, blocks=None,
            slots=64, cu=None, used=None, start=None, table=None,
-           num_cores=None, eps=None, seed=0):
+           eps=None, seed=0):
     """Deterministic inputs, the CPU oracle and the NPU tensors of one case: packed ``x`` ``[t, 5120]`` and the
     ``cu_seqlens`` of ``batch`` segments (``cu`` given, else ``t`` split evenly).  ``eps`` (V4.1) is passed through
     to the oracle and, when not ``None``, to the operator."""
@@ -106,9 +106,9 @@ def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, blocks=None,
         for value in lengths:
             cu.append(cu[-1] + value)
     x = torch.randn((int(t), HIDDEN), generator=rng).to(torch.bfloat16)
-    wkv = (torch.randn((HEAD, HIDDEN), generator=rng) * 0.02).to(torch.bfloat16)
-    wgate = (torch.randn((HEAD, HIDDEN), generator=rng) * 0.02).to(torch.bfloat16)
-    norm_w = (torch.rand((HEAD,), generator=rng) * 0.5 + 0.75).to(torch.bfloat16)
+    w_kv = (torch.randn((HEAD, HIDDEN), generator=rng) * 0.02).to(torch.bfloat16)
+    w_gate = (torch.randn((HEAD, HIDDEN), generator=rng) * 0.02).to(torch.bfloat16)
+    norm_weight_cmpkv = (torch.rand((HEAD,), generator=rng) * 0.5 + 0.75).to(torch.bfloat16)
     blocks = int(blocks if blocks is not None else batch)
     cache = initial_cache(torch, blocks, int(slots))
     used_l = list(used) if used is not None else list(lengths)
@@ -118,18 +118,16 @@ def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, blocks=None,
     used_t = torch.tensor(used_l, dtype=torch.int32)
     start_t = torch.tensor(start_l, dtype=torch.int32)
     table_t = torch.tensor(table_l, dtype=torch.int32)
-    expected, _ = golden(torch, x, wkv, wgate, cache, ratio, norm_w,
+    expected, _ = golden(torch, x, w_kv, w_gate, cache, ratio, norm_weight_cmpkv,
                          state_block_table=table_l, cu_seqlens=cu_t,
                          seqused=used_t, start_pos=start_t, eps=eps)
-    args = (x.npu(), wkv.npu(), wgate.npu(), cache.npu(), int(ratio), norm_w.npu())
+    args = (x.npu(), w_kv.npu(), w_gate.npu(), cache.npu(), int(ratio), norm_weight_cmpkv.npu())
     options = {
         "state_block_table": table_t.npu(),
         "cu_seqlens": cu_t.npu(),
         "seqused": used_t.npu(),
         "start_pos": start_t.npu(),
     }
-    if num_cores is not None:
-        options["num_cores"] = int(num_cores)
     if eps is not None:
         options["eps"] = float(eps)
     # One declared output: the harness expects the bare Tensor, not a 1-tuple
@@ -140,7 +138,7 @@ def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, blocks=None,
 
 def verify_effect(torch, call, args, options, outputs):
     """Check the in-place cache update the fresh output cannot express."""
-    x, wkv, wgate, cache, _ratio, _norm_w = args
+    x, w_kv, w_gate, cache, _ratio, _norm_weight_cmpkv = args
     blocks, slots = int(cache.shape[0]), int(cache.shape[1])
     cu = options.get("cu_seqlens")
     if cu is None:
@@ -155,13 +153,13 @@ def verify_effect(torch, call, args, options, outputs):
              if options.get("start_pos") is not None else [0] * batch)
     table = (options["state_block_table"].detach().to("cpu").tolist()
              if options.get("state_block_table") is not None else list(range(batch)))
-    wkv_c, wgate_c = wkv.detach().to("cpu"), wgate.detach().to("cpu")
+    w_kv_c, w_gate_c = w_kv.detach().to("cpu"), w_gate.detach().to("cpu")
     atol, rtol = CACHE_TOLERANCE
     pristine = initial_cache(torch, blocks, slots)
     touched = set()
     for b in range(batch):
         rows = host[bases[b]:bases[b] + used[b]]
-        kv, score = _project(torch, rows, wkv_c, wgate_c)
+        kv, score = _project(torch, rows, w_kv_c, w_gate_c)
         expected = {}
         for i in range(int(used[b])):
             expected[(start[b] + i) % slots] = i
@@ -194,8 +192,6 @@ CASE_PARAMETERS = (
     dict(t=96, ratio=3, batch=3, start=[0, 5, 2], used=[30, 20, 32], seed=7),
     # ring wrap: fewer slots than written rows, permuted block table
     dict(t=96, ratio=16, blocks=8, slots=16, table=[3, 0, 7], batch=3, seed=8),
-    # scheduling hint must not change the result
-    dict(t=96, ratio=8, num_cores=8, seed=9),
     # multi-tile shapes of the fused path
     dict(t=256, ratio=4, batch=2, seed=12),
     dict(t=257, ratio=4, batch=1, seed=13),
