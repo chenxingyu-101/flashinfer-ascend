@@ -3,8 +3,11 @@
 The oracle is a direct transcription of the Triton reference math
 (``references/triton_compressor.py``): BF16 projections accumulated in FP32,
 a softmax over the ``cmp_ratio`` rows of every complete group, BF16 rounding of
-the pooled row, RMSNorm with ``norm_w`` (eps ``1e-20``) and the in-place ring
-update of ``state_cache``.  It runs on the CPU and never imports the kernel.
+the pooled row, RMSNorm with ``norm_w`` (eps ``1e-20`` unless the caller passes
+``eps``) and the in-place ring update of ``state_cache``.  The output is
+token-aligned (V4.1): ``[T, 512]`` packed / ``[B, S, 512]`` BSH, every complete
+group at its last token's row, all other rows 0.  It runs on the CPU and never
+imports the kernel.
 """
 
 from .operator import HEAD, HIDDEN, ROW
@@ -38,11 +41,14 @@ def _project(torch, rows, wkv, wgate):
 
 
 def golden(torch, x, wkv, wgate, state_cache, cmp_ratio, norm_w,
-           state_block_table=None, cu_seqlens=None, seqused=None, start_pos=None):
-    """Return ``(cmp_kv, cache_after)``; ``cache_after`` is a CPU FP32 copy."""
+           state_block_table=None, cu_seqlens=None, seqused=None, start_pos=None, eps=None):
+    """Return ``(cmp_kv, cache_after)``; ``cache_after`` is a CPU FP32 copy.
+    ``cmp_kv`` is token-aligned (V4.1): ``[T, 512]`` packed / ``[B, S, 512]`` BSH, the g-th complete group
+    of segment b at row ``lo + (g + 1) ratio - start[b] % ratio - 1`` and 0 elsewhere."""
     ratio = int(cmp_ratio)
     cu = None if cu_seqlens is None else [int(v) for v in cu_seqlens]
     batch = len(cu) - 1 if cu is not None else int(x.shape[0])
+    eps = RMSNORM_EPS if eps is None else float(eps)
     blocks, slots = int(state_cache.shape[0]), int(state_cache.shape[1])
     cache = state_cache.detach().to("cpu", torch.float32).clone()
     wkv_c, wgate_c = wkv.detach().to("cpu"), wgate.detach().to("cpu")
@@ -53,9 +59,8 @@ def golden(torch, x, wkv, wgate, state_cache, cmp_ratio, norm_w,
     table = ([int(v) for v in state_block_table] if state_block_table is not None
              else list(range(batch)))
     host = x.detach().to("cpu")
-    rows_out = (min(int(host.shape[0]), int(host.shape[0]) // ratio + batch) if packed
-                else 0)
-    pieces = []
+    out = (torch.zeros(int(host.shape[0]), HEAD, dtype=torch.bfloat16) if packed
+           else torch.zeros(batch, int(host.shape[1]), HEAD, dtype=torch.bfloat16))
     for b in range(batch):
         rows = host[bases[b]:bases[b] + used[b]] if packed else host[b][:used[b]]
         kv, score = _project(torch, rows, wkv_c, wgate_c)
@@ -68,40 +73,30 @@ def golden(torch, x, wkv, wgate, state_cache, cmp_ratio, norm_w,
         tokens = torch.cat([torch.stack(head) if head else torch.empty(0, ROW),
                             torch.cat([kv, score], dim=1)])
         groups = int(tokens.shape[0]) // ratio
-        pooled_rows = []
         for g in range(groups):
             group = tokens[g * ratio:(g + 1) * ratio]
             prob = group[:, HEAD:].softmax(dim=0)
             pooled = (group[:, :HEAD] * prob).sum(dim=0).to(torch.bfloat16).float()
             var = pooled.square().mean()
-            pooled_rows.append((pooled * torch.rsqrt(var + RMSNORM_EPS) * norm_c)
-                               .to(torch.bfloat16))
-        out_batch = torch.zeros(groups, HEAD, dtype=torch.bfloat16)
-        if groups:
-            out_batch = torch.stack(pooled_rows)
-        pieces.append(out_batch)
+            row = (pooled * torch.rsqrt(var + eps) * norm_c).to(torch.bfloat16)
+            # the group's last token row (relative to the segment start), never before it
+            position = (g + 1) * ratio - residual - 1
+            if packed:
+                out[bases[b] + position] = row
+            else:
+                out[b, position] = row
         for i in range(int(used[b])):
             slot = (start[b] + i) % slots
             cache[table[b], slot, :HEAD] = kv[i]
             cache[table[b], slot, HEAD:] = score[i]
-    if not packed:
-        rows_per_segment = (int(host.shape[1]) + ratio - 1) // ratio
-        out = torch.zeros(batch, rows_per_segment, HEAD, dtype=torch.bfloat16)
-        for b in range(batch):
-            out[b, :pieces[b].shape[0]] = pieces[b]
-    else:
-        out = torch.zeros(rows_out, HEAD, dtype=torch.bfloat16)
-        offset = 0
-        for piece in pieces:
-            out[offset:offset + piece.shape[0]] = piece
-            offset += int(piece.shape[0])
     return out, cache
 
 
 def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, s=None, blocks=None,
            slots=64, cu=None, used=None, start=None, table=None,
-           num_cores=None, seed=0):
-    """Deterministic inputs, the CPU oracle and the NPU tensors of one case."""
+           num_cores=None, eps=None, seed=0):
+    """Deterministic inputs, the CPU oracle and the NPU tensors of one case.
+    ``eps`` (V4.1) is passed through to the oracle and, when not ``None``, to the operator."""
     rng = torch.Generator().manual_seed(20261129 + seed + int(ratio))
     if s is not None:
         x = torch.randn((batch, s, HIDDEN), generator=rng).to(torch.bfloat16)
@@ -135,7 +130,7 @@ def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, s=None, blocks=None,
     table_t = torch.tensor(table_l, dtype=torch.int32)
     expected, _ = golden(torch, x, wkv, wgate, cache, ratio, norm_w,
                          state_block_table=table_l, cu_seqlens=cu_t,
-                         seqused=used_t, start_pos=start_t)
+                         seqused=used_t, start_pos=start_t, eps=eps)
     args = (x.npu(), wkv.npu(), wgate.npu(), cache.npu(), int(ratio), norm_w.npu())
     options = {
         "state_block_table": table_t.npu(),
@@ -145,6 +140,8 @@ def sample(torch, torch_npu, *, t=96, ratio=16, batch=1, s=None, blocks=None,
     }
     if num_cores is not None:
         options["num_cores"] = int(num_cores)
+    if eps is not None:
+        options["eps"] = float(eps)
     # One declared output: the harness expects the bare Tensor, not a 1-tuple
     # (``_outputs`` wraps a single result itself for ``count == 1``), and the
     # oracle stays on the CPU (only the actual output is moved there).
@@ -213,6 +210,35 @@ CASE_PARAMETERS = (
     # multi-tile shapes of the fused path
     dict(t=256, ratio=4, batch=2, seed=12),
     dict(t=257, ratio=4, batch=1, seed=13),
+    # V4.1 (token-aligned output, runtime eps): the spec examples at R = 2
+    dict(t=6, ratio=2, start=[0], seed=14),
+    dict(t=6, ratio=2, start=[1], seed=15),
+    dict(t=1, ratio=2, start=[0], seed=16),
+    dict(batch=1, s=6, ratio=2, start=[0], seed=17),
+    dict(batch=1, s=6, ratio=2, start=[1], seed=18),
+    # start parity on the fused path (B < 4: K-split / co-pool, single row holes at R = 2).
+    # The harness calls every case twice on the same cache and expects the same output, so a
+    # case with a residual group (start % ratio != 0) must leave the residual slots
+    # (positions start - start % ratio .. start - 1) unwritten by the first call: used + start % ratio <= slots.
+    dict(t=96, ratio=2, start=[0], seed=19),
+    dict(t=96, ratio=2, start=[1], slots=128, seed=20),
+    # start parity on the segment-parallel path (T < 256, B >= 4), odd / even starts mixed
+    dict(t=96, ratio=2, batch=6, start=[1, 0, 1, 0, 1, 0], seed=21),
+    # seqused < segment length on the segment-parallel path, starts 0..3 at R = 4 (start = R - 1 included)
+    dict(t=128, ratio=4, batch=4, cu=[0, 40, 64, 100, 128], used=[30, 40, 20, 28], start=[1, 2, 3, 0], seed=22),
+    # ring wrap with start > slots on the segment-parallel path (starts multiple of the ratio: a residual
+    # group cannot survive a wrapping first call, so the residual + wrap combination is covered by the
+    # differential regression only)
+    dict(t=96, ratio=8, batch=4, slots=4, start=[8, 0, 16, 0], seed=23),
+    # multi-request, multi-tile fused path: odd starts, seqused < segment length, start = R - 1
+    dict(t=384, ratio=4, batch=3, slots=128, start=[1, 0, 3], used=[100, 128, 90], seed=24),
+    dict(t=512, ratio=8, slots=512, start=[7], used=[400], seed=25),
+    # BSH with both parities on both paths (B = 2 fused, B = 4 segment-parallel)
+    dict(batch=2, s=12, ratio=2, start=[1, 0], seed=26),
+    dict(batch=4, s=10, ratio=2, start=[1, 0, 1, 0], seed=27),
+    # caller eps (runtime scalar) on both paths
+    dict(t=96, ratio=4, eps=1e-6, start=[1], slots=128, seed=28),
+    dict(t=96, ratio=2, batch=4, eps=1e-6, start=[1, 0, 1, 0], seed=29),
 )
 # BF16 output: the pooled row is BF16-rounded inside the kernel, so a value that
 # sits on a rounding boundary may land one ulp away from the oracle (the project

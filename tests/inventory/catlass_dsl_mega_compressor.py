@@ -49,7 +49,7 @@ KERNELS = (
             dtypes=("bfloat16", "bfloat16", "bfloat16", "float32", "bfloat16",
                     "int32", "int32", "int32", "int32", "bfloat16"),
             shapes=((96, 5120), (512, 5120), (512, 5120), (8, 64, 1024), (512,),
-                    (3,), (4,), (3,), (3,), (9, 512)),
+                    (3,), (4,), (3,), (3,), (96, 512)),
             physical_layouts=("ND",) * 10,
             specializations=(("tensor_contract", "supported"),),
         ),

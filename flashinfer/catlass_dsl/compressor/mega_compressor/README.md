@@ -20,7 +20,7 @@ import flashinfer
 cmp_kv = flashinfer.mega_compressor(
     x, wkv, wgate, state_cache, cmp_ratio, norm_w,
     state_block_table=None, cu_seqlens=None, seqused=None,
-    start_pos=None, num_cores=None,
+    start_pos=None, num_cores=None, eps=1e-20,
 )
 ```
 
@@ -45,7 +45,7 @@ cmp_kv = flashinfer.mega_compressor(
 
 - `x`：`[T, 5120]`（packed）或 `[B, S, 5120]`（BSH）
 - `cmp_ratio ∈ [2, 128]`
-- `T` / 输出组数 `G ∈ [1, 65536]`，`BLK ∈ [1, 65536]`，`SLC ∈ [1, 4096]`
+- `T` / 输出行数 `G ∈ [1, 65536]`（V4.1：输出 token 对齐，TH 的行数即 `T`），`BLK ∈ [1, 65536]`，`SLC ∈ [1, 4096]`
 - 仅支持 ND 物理布局
 - `state_cache` 按 `state_block_table[b]` 指定的 block、`pos % SLC` 原地更新，属调用的副作用，不是返回值
 
@@ -55,16 +55,16 @@ cmp_kv = flashinfer.mega_compressor(
 
 ```text
 mega_compressor(x, wkv, wgate, state_cache, cmp_ratio, norm_w,
-                state_block_table, cu_seqlens, seqused, start_pos, num_cores):
+                state_block_table, cu_seqlens, seqused, start_pos, num_cores, eps):
     kv    = x @ wkv^T
     score = x @ wgate^T
 
-    for 每个 segment 的每个完整 cmp_ratio 分组:
+    out = zeros([T, 512] 或 [B, S, 512])          # V4.1: token 对齐
+    for 每个 segment b 的每个完整 cmp_ratio 分组 g:
         if 分组头位于 segment 起点之前:      # ratio 不整除 start_pos 时
             分组头的 kv / score 从 state_cache 读取
         pooled = sum(softmax(score) * kv)
-
-    out = rmsnorm(pooled, norm_w)
+        out[lo_b + (g + 1) * cmp_ratio - start_pos[b] % cmp_ratio - 1] = rmsnorm(pooled, norm_w, eps)
 
     # 每个 segment 末尾 SLC 行 projection 原地写回 ring cache
     state_cache[blk, pos % SLC] = [kv | score]
@@ -72,7 +72,8 @@ mega_compressor(x, wkv, wgate, state_cache, cmp_ratio, norm_w,
     return out
 ```
 
-- 未被完整分组覆盖的输出行为 0
+- 输出 token 对齐（V4.1）：第 `g` 个完整分组写在它最后一个 token 所在行 `lo + (g + 1) * cmp_ratio - start_pos[b] % cmp_ratio - 1`（TH `lo = cu_seqlens[b]`，BSH `lo = b * S`），其余行（段内空洞、`seqused` 之后、`cu_seqlens[-1]` 之后）严格为 0，每次调用都显式写 0
+- 输出已完成 RMSNorm，调用方不得再做 RMSNorm
 - `seqused` 限制每个 segment 的有效 token 数；`start_pos` 给出 ring 位置，`start_pos % cmp_ratio != 0` 时会读取上一 token 的历史行
 
 ## 参数说明
@@ -95,7 +96,7 @@ mega_compressor(x, wkv, wgate, state_cache, cmp_ratio, norm_w,
 
 | 参数 | 形状 | 数据类型 | 格式 | 说明 |
 | --- | --- | --- | :---: | --- |
-| `cmp_kv` | TH：`[min(T, T // cmp_ratio + B), 512]`；BSH：`[B, ceil(S / cmp_ratio), 512]` | BF16 | ND | pooling + RMSNorm 结果，未覆盖的行置 0 |
+| `cmp_kv` | TH：`[T, 512]`；BSH：`[B, S, 512]`（token 对齐） | BF16 | ND | pooling + RMSNorm 结果：完整分组写在它最后一个 token 所在行，其余行每次调用显式写 0；已归一化，调用方不得再做 RMSNorm |
 
 ### 属性
 
@@ -103,10 +104,12 @@ mega_compressor(x, wkv, wgate, state_cache, cmp_ratio, norm_w,
 | --- | --- | --- | --- |
 | `cmp_ratio` | int | - | `2 ≤ cmp_ratio ≤ 128` |
 | `num_cores` | int? | `None` | 调度提示，不影响结果；缺省用当前设备的 cube 核数 |
+| `eps` | float | `1e-20` | RMSNorm 的 eps，非负浮点；缺省即参考实现的 `1e-20`。运行时标量，不触发重编译 |
 
 ## 实现说明
 
 - 单个 MIX kernel（`block_num = min(num_cores, cube 核数)`），cube 负责双投影 GEMM，AIV 负责 pooling / RMSNorm / cache 写回
 - 核数不足时按 `KG = NB // (4 · MT)` 把每个 N tile 切成 KG 个 K 片，一片一 block；fp32 partial 写 GM，`kg == 0` 的 owner 在 UB 内按片求和，不使用 atomic
-- 向量段由全部 `2 · NB` 个 AIV 共同承担（token 行、分组、pchg、零行按份额划分），RMSNorm 按 segment 批处理
-- `KG == 1` 与 segment-parallel 路径保持原有实现，编译产物与基线逐条一致
+- 向量段由全部 `2 · NB` 个 AIV 共同承担（token 行、分组、pchg 按份额划分），RMSNorm 按 segment 批处理
+- V4.1：输出 token 对齐后，所有非完成行由各 AIV 按输出行份额（`[G·a/A, G·(a+1)/A)`）在 norm 写入之后统一写 0，连续空洞合并成一次 MTE3；完成行与零行的谓词天然互斥，不加全图 barrier。`eps` 作为 `Float32` 运行时标量随 launch payload 传递，不进 metadata key / 编译 key
+- `KG == 1` 与 segment-parallel 路径的 GEMM / pooling / cache 写回结构不变（V4.1 只改输出几何与 eps 传参）
