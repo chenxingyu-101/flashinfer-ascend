@@ -223,6 +223,10 @@ BK0S = 64        # R33-01: L0 K step of sp_kernel (half the MTE1 -> MMAD hand-of
 NT = 4            # N tiles per M tile (1024 / 256)
 HPR = 128         # rows per AIV half
 RING = NT         # fp32 GM tile slots (slot == nt): only the short last tile of the launch uses them
+BK0_KS = 64         # R41: L0 K step of the K-split cube loop (half the MTE1 -> MMAD hand-offs of BK0 = 32; L0A/L0B
+                   #   2 x 32 KB each at BMX = 256, the budget sp_kernel uses with BK0S = 64); KG == 1 keeps BK0
+RC_KS = 16          # R40 default K-split reduction: rows per MTE2 chunk of a partial tile (16 x 256 f32 = 16 KB, x2);
+                   #   halved when HIST > 16 (UB: the history buffer grows to 32 / 64 rows, see fused_kernel)
 FW = 64           # one software flag slot = 64 int32 words (256 B: one SIMD store / one MTE block).
                   #   residual flags: one slot per (segment, N tile): the finaliser publishes (b, nt) after its
                   #   history read of N tile nt, a writer of that segment's cache rows polls (b, nt) before its
@@ -467,10 +471,10 @@ def stage_x_kernel(x: tla.Tensor, scratch: tla.Tensor, T: tla.Int32) -> None:
 
 _STAGE_WS = {}    # device index -> [BM, HIDDEN] bf16 staging scratch (T < BM)
 
-
 def _stage_small(x2d, T, device_index):
     """T < BM: stage x into the persistent scratch and return the biased data pointer under which logical
-    row -(BM - T) is scratch row 0 (the kernel's GEMM window [T - BM, T) is then in bounds)."""
+    row -(BM - T) is scratch row 0 (the kernel's GEMM window [T - BM, T) is then in bounds; a K-split M tile of
+    BMX < BM rows reads the window [T - BMX, T) = scratch rows [BM - BMX, BM), zero rows then x, unchanged)."""
     buf = _STAGE_WS.get(device_index)
     if buf is None:
         buf = _STAGE_WS[device_index] = torch.zeros((BM, HIDDEN), dtype=torch.bfloat16, device=device_index)
@@ -853,6 +857,396 @@ def _flush_rows(t64, k, pchg, ubn, ubo, out, ubg, i0, nb, orow, f_m2v_n, f_v3_o,
     tla.set_flag(f_m3v_o)
 
 
+@tla.jit
+def _ks_reduce(ubt_flat, tilegm, t64, nt64, row0, rs, hb, re, f_m2v_r, f_v2m_r, ubr_flat, RC, BMX, KG):
+    """R40 K-split reduction (KG > 1): the owner AIV (the block that pools this N tile, i.e. the pooled-row owner)
+    sums the K slices kg = 1 .. KG - 1 of
+    its N tile into its own ubt half -- ubt rows [rs - hb, re - hb) += slot (t NT + nt) KG + kg, rows
+    [row0 + rs - hb, row0 + re - hb) (the slices' rows of the same tile rows; row0 = this half's first tile row) --
+    in chunks of RC rows through the two UB chunk buffers (parity-unrolled ping-pong: a flag cannot be chosen by a
+    runtime index in this DSL).  The slices are complete: loop A's grid barrier precedes the call.  Nothing to do
+    for an empty half (re <= rs)."""
+    n = re - rs
+    if n > 0:
+        nch2 = (n + 2 * RC - 1) // (2 * RC)
+        BN64 = tla.Int64(BN)
+        for kg in tla.range_constexpr(1, KG):
+            slot = (t64 * tla.Int64(NT) + nt64) * tla.Int64(KG) + tla.Int64(kg)
+            for c2 in tla.range(0, nch2):
+                r0 = c2 * 2 * RC
+                n0 = n - r0
+                if n0 > RC:
+                    n0 = RC
+                tla.wait_flag(f_v2m_r[0])      # MTE2: chunk buffer 0 free
+                src = tla.make_tensor(tilegm.ptr + slot * tla.Int64(BMX * BN)
+                                      + (row0 + rs - hb + r0).to(tla.Int64) * BN64, _lay2(n0, BN, BN))
+                tla.copy(tla.make_tensor(ubr_flat[0].ptr, _lay2(n0, BN, BN)), src)   # same [n0, BN] shape both sides
+                tla.set_flag(f_m2v_r[0])
+                tla.wait_flag(f_m2v_r[0])      # VECTOR
+                _add_chunks(ubt_flat, rs - hb + r0, ubr_flat[0], n0)
+                tla.set_flag(f_v2m_r[0])
+                r1 = r0 + RC
+                n1 = n - r1
+                if n1 > 0:                     # second chunk of the pair (an odd chunk count ends on buffer 0)
+                    if n1 > RC:
+                        n1 = RC
+                    tla.wait_flag(f_v2m_r[1])  # MTE2: chunk buffer 1 free
+                    src = tla.make_tensor(tilegm.ptr + slot * tla.Int64(BMX * BN)
+                                          + (row0 + rs - hb + r1).to(tla.Int64) * BN64, _lay2(n1, BN, BN))
+                    tla.copy(tla.make_tensor(ubr_flat[1].ptr, _lay2(n1, BN, BN)), src)
+                    tla.set_flag(f_m2v_r[1])
+                    tla.wait_flag(f_m2v_r[1])  # VECTOR
+                    _add_chunks(ubt_flat, rs - hb + r1, ubr_flat[1], n1)
+                    tla.set_flag(f_v2m_r[1])
+
+
+@tla.jit
+def _add_chunks(ubt_flat, row0, ubr_flat, n):
+    """SIMD: ubt rows [row0, row0 + n) += ubr (n x 256 f32, flat), 64-lane chunks (4 per row)."""
+    with tla.vec.func(mode="simd"):
+        preg = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
+        n4 = n * 4
+        for ch in tla.range(0, n4):
+            dstc = _chunk(ubt_flat, row0 * 4 + ch)
+            srcc = _chunk(ubr_flat, ch)
+            dstc.store(tla.add(dstc.load(), srcc.load(), mask=preg), mask=preg)
+        tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+
+
+
+@tla.jit
+def _copool_work(ubt_flat, ubt_ptr, ubh_ptr, ubh_flat, ubp_flat, ubx, ubz, ubw, ubf, pchg, flags, state, out, tilegm,
+                 meta, tbl, nt, a, A, T, B, cs, rpb, out_rows, R, seq, MTX, o_tws, o_ts, o_te, KG, BMX, HIST, TH,
+                 f_v2m_h, f_m2v_h, f_m23_h, f_v3_p, f_m3v_p, f_v3_w, f_m3v_w, f_m2v_f, f_m2v_t, f_m23_t, f_m32_t,
+                 f_v2m2_t, f_m2v_r, f_v2m_r, ubr_flat, RC, f_v3_z, f_v3_t, cv_free, ubs_c, f_vr_m2):
+    """R41 co-pooling, the vector phase of one AIV between grid barrier #1 (all partials in GM) and the final grid
+    barrier (the pchg exchange).  AIV ``a`` (of the A = 2 KG MT AIVs of N tile ``nt``: its KG blocks over all
+    M tiles) owns the token rows [ra, rb) = [T a/A, T (a+1)/A) for the cache writes and the pooled groups
+    [ja, jb) = [G a/A, G (a+1)/A) (global indices over the segments); it loads the kg = 0 slice of the union
+    row span [rlo, rhi) -- split at M tile boundaries, every piece from its own tile's slots (tile row =
+    token row - tws_t) -- sums the other slices (_ks_reduce), pools its groups whole (a history-extended first
+    group reads the state cache; its
+    finaliser publishes the residual flag), writes the cache rows of [ra, rb), the pchg rows [ja, jb) (half 0,
+    its N tile's columns) and the BSH zero rows of its output share."""
+    R64 = R.to(tla.Int64)
+    cs64 = cs.to(tla.Int64)
+    BN64 = tla.Int64(BN)
+    FW64 = tla.Int64(FW)
+    HEAD64 = tla.Int64(HEAD)
+    nt64 = nt.to(tla.Int64)
+    TS64 = tla.Int64(NT * KG * BMX * BN)   # partial slots per M tile
+    G = tla.as_numeric(0)          # pooled rows of the launch (all segments)
+    for b0 in tla.range(0, B):
+        G = G + meta[3 * B + b0]
+    # names (re)assigned inside the segment loops (DSL rule: initialise before a dynamic loop)
+    lo = tla.as_numeric(0)
+    used = tla.as_numeric(0)
+    st64 = tla.Int64(0)
+    tbl64 = tla.Int64(0)
+    smod = tla.as_numeric(0)
+    gb = tla.as_numeric(0)
+    ob = tla.as_numeric(0)
+    g = tla.as_numeric(0)
+    g1 = tla.as_numeric(0)
+    f0 = tla.as_numeric(0)
+    f1 = tla.as_numeric(0)
+    ra_g = tla.as_numeric(0)
+    rb_g = tla.as_numeric(0)
+    nh = tla.as_numeric(0)
+    plain = tla.as_numeric(0)
+    j = tla.as_numeric(0)
+    slot0 = tla.as_numeric(0)
+    ts1 = tla.as_numeric(0)
+    te1 = tla.as_numeric(0)
+    tws1 = tla.as_numeric(0)
+    lo1 = tla.as_numeric(0)
+    hi1 = tla.as_numeric(0)
+    ts2 = tla.as_numeric(0)
+    te2 = tla.as_numeric(0)
+    tws2 = tla.as_numeric(0)
+    lo2 = tla.as_numeric(0)
+    hi2 = tla.as_numeric(0)
+    nloc = tla.as_numeric(0)      # pooled rows in ubp
+    hist_any = tla.as_numeric(0)
+    z_done = tla.as_numeric(0)
+    ra = T * a // A
+    rb = T * (a + 1) // A
+    ja = G * a // A
+    jb = G * (a + 1) // A
+    rlo = ra                     # [rlo, rhi): the cache range plus the token rows of the groups [ja, jb)
+    rhi = rb
+    for b1 in tla.range(0, B):
+        lo = meta[b1]
+        used = meta[B + b1]
+        smod = (meta[2 * B + b1].to(tla.Int64) % R64).to(tla.Int32)
+        gb = meta[3 * B + b1]
+        g0 = ja - j
+        if g0 < 0:
+            g0 = 0
+        g1 = jb - j
+        if g1 > gb:
+            g1 = gb
+        if g1 > g0:
+            f_lo = lo + g0 * R - smod            # first row of the share's first group (>= lo)
+            if f_lo < lo:
+                f_lo = lo
+            f_hi = lo + (g1 - 1) * R - smod + R  # end of its last group (<= lo + used)
+            if f_hi > lo + used:
+                f_hi = lo + used
+            if f_lo < rlo:
+                rlo = f_lo
+            if f_hi > rhi:
+                rhi = f_hi
+        j = j + gb
+    n = rhi - rlo
+    if n > 0:
+        # ---- the kg = 0 slice rows [rlo, rhi) -> ubt rows [0, n), piecewise per M tile (tile t: token rows
+        #      [ts_t, te_t) live in slot rows [ts_t - tws_t, te_t - tws_t) of slot (t NT + nt) KG)
+        tla.set_flag(f_vr_m2)
+        tla.wait_flag(f_vr_m2)          # MTE2: ordered after the barrier wait
+        tla.wait_flag(f_v2m2_t)         # MTE2: SIMD is done reading ubt
+        tla.wait_flag(f_m32_t)          # MTE2: MTE3 is done reading ubt
+        if MTX == 1:                     # MTX = NB / (NT KG): compile-time tile count (structural, like KG)
+            tws1 = meta[o_tws]
+            src = tla.make_tensor(tilegm.ptr + nt64 * tla.Int64(KG * BMX * BN) + (rlo - tws1).to(tla.Int64) * BN64,
+                                  _lay2(n, BN, BN))
+            tla.copy(tla.make_tensor(ubt_ptr, _lay2(n, BN, BN)), src)
+        else:
+            for t1 in range(0, MTX):
+                ts1 = meta[o_ts + t1]
+                te1 = meta[o_te + t1]
+                tws1 = meta[o_tws + t1]
+                lo1 = rlo
+                if lo1 < ts1:
+                    lo1 = ts1
+                hi1 = rhi
+                if hi1 > te1:
+                    hi1 = te1
+                if hi1 > lo1:
+                    src = tla.make_tensor(tilegm.ptr + t1.to(tla.Int64) * TS64 + nt64 * tla.Int64(KG * BMX * BN)
+                                          + (lo1 - tws1).to(tla.Int64) * BN64, _lay2(hi1 - lo1, BN, BN))
+                    tla.copy(tla.make_tensor(ubt_ptr + (lo1 - rlo).to(tla.Int64) * BN64, _lay2(hi1 - lo1, BN, BN)), src)
+        tla.set_flag(f_m2v_t)
+        tla.set_flag(f_m23_t)
+        tla.wait_flag(f_m2v_t)          # VECTOR: the slot rows are copied out
+        tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)   # release the slot (ubt is private)
+        if MTX == 1:
+            _ks_reduce(ubt_flat, tilegm, tla.Int64(0), nt64, rlo - tws1, 0, 0, n, f_m2v_r, f_v2m_r, ubr_flat, RC, BMX, KG)
+        else:
+            for t2 in range(0, MTX):
+                ts2 = meta[o_ts + t2]
+                te2 = meta[o_te + t2]
+                tws2 = meta[o_tws + t2]
+                lo2 = rlo
+                if lo2 < ts2:
+                    lo2 = ts2
+                hi2 = rhi
+                if hi2 > te2:
+                    hi2 = te2
+                if hi2 > lo2:
+                    _ks_reduce(ubt_flat, tilegm, t2.to(tla.Int64), nt64, rlo - tws2, lo2 - rlo, 0, hi2 - rlo,
+                               f_m2v_r, f_v2m_r, ubr_flat, RC, BMX, KG)
+    else:
+        tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)   # empty share: release the slot unread (the cube's final wait)
+    # ---- groups [ja, jb): pool whole (the token rows live in ubt rows [., rlo))
+    j = tla.as_numeric(0)
+    for b2 in tla.range(0, B):
+        lo = meta[b2]
+        used = meta[B + b2]
+        st64 = meta[2 * B + b2].to(tla.Int64)
+        smod = (st64 % R64).to(tla.Int32)
+        gb = meta[3 * B + b2]
+        ob = meta[4 * B + b2]
+        if used > 0:
+            tbl64 = tbl[b2].to(tla.Int64)
+            g = ja - j
+            if g < 0:
+                g = 0
+            g1 = jb - j
+            if g1 > gb:
+                g1 = gb
+            while g < g1:
+                f0 = lo + g * R - smod             # first row (precedes lo for a history-extended first group)
+                f1 = f0 + R                        # <= lo + used (complete group)
+                ra_g = f0
+                if ra_g < lo:
+                    ra_g = lo
+                rb_g = f1
+                nh = lo - f0
+                if nh < 0:
+                    nh = 0
+                plain = 0
+                if nh <= HIST:
+                    plain = 1
+                if nh > 0:
+                    hist_any = 1
+                    if nh <= HIST:
+                        tla.wait_flag(f_v2m_h)     # VECTOR: previous history read complete
+                        slot0 = ((st64 - nh.to(tla.Int64)) % cs64).to(tla.Int32)
+                        _hist_rows(ubh_ptr, state, tbl64 * cs64, slot0, nh, cs, nt)
+                        tla.set_flag(f_m2v_h)
+                        tla.wait_flag(f_m2v_h)
+                        for cb in tla.range_constexpr(2):
+                            _local_state(ubt_flat, ubh_flat, nh, ra_g - rlo, rb_g - rlo, cb, ubx, plain)
+                        tla.set_flag(f_v2m_h)     # VECTOR -> MTE2: ubh may be reloaded
+                    else:
+                        # long history (ratio > 65): running online merge over chunks of HIST rows
+                        nchunk = (nh + HIST - 1) // HIST
+                        nh64l = nh.to(tla.Int64)
+                        for c in tla.range(0, nchunk):
+                            off = c * HIST
+                            n_c = nh - off
+                            if n_c > HIST:
+                                n_c = HIST
+                            slot0l = ((st64 - nh64l + off.to(tla.Int64)) % cs64).to(tla.Int32)
+                            tla.wait_flag(f_v2m_h)     # VECTOR: previous chunk's reads complete
+                            _hist_rows(ubh_ptr, state, tbl64 * cs64, slot0l, n_c, cs, nt)
+                            tla.set_flag(f_m2v_h)
+                            tla.wait_flag(f_m2v_h)
+                            for cbl in tla.range_constexpr(2):
+                                _hist_state(ubh_flat, n_c, cbl, ubx)
+                            tla.set_flag(f_v2m_h)     # VECTOR -> MTE2: ubh may be reloaded
+                            if c == 0:
+                                _copy_state(ubx, ubs_c)
+                            else:
+                                for cbm in tla.range_constexpr(2):
+                                    _merge_state(ubx, ubs_c, cbm)
+                                _copy_state(ubx, ubs_c)
+                        for cbf in tla.range_constexpr(2):
+                            _local_state(ubt_flat, ubh_flat, 0, ra_g - rlo, rb_g - rlo, cbf, ubx, 0)
+                        for cbm2 in tla.range_constexpr(2):
+                            _merge_state(ubx, ubs_c, cbm2)
+                else:
+                    for cb2 in tla.range_constexpr(2):
+                        _local_state(ubt_flat, ubh_flat, 0, ra_g - rlo, rb_g - rlo, cb2, ubx, plain)
+                for cb4 in tla.range_constexpr(2):
+                    _finalize(ubx, cb4, ubp_flat, nloc * 2 + cb4, 1 - plain)
+                nloc = nloc + 1
+                if (g == 0) and (smod > 0):        # the segment's history-extended first group: residual flag
+                    tla.wait_flag(f_m3v_w)
+                    _publish(ubw, flags.ptr + (b2 * NT + nt).to(tla.Int64) * FW64, seq, f_v3_w, f_m3v_w)
+                g = g + 1
+        j = j + gb
+    if hist_any == 1:
+        tla.set_flag(f_m23_h)             # MTE2: all history reads are complete -> own cache write (MTE3)
+    # ---- residual ordering: cache rows of a segment whose first group reads history wait for its finaliser
+    j = tla.as_numeric(0)
+    for b3 in tla.range(0, B):
+        if (meta[6 * B + b3] != 0) and (meta[B + b3] > 0) and (meta[b3] < rb) and (meta[b3] + meta[B + b3] > ra):
+            if (j < ja) or (j >= jb):     # this AIV does not pool that segment's group 0
+                _poll(ubf, flags.ptr + (b3 * NT + nt).to(tla.Int64) * FW64, seq, f_m2v_f)
+        j = j + meta[3 * B + b3]
+    tla.set_flag(f_v3_t)                  # VECTOR -> MTE3: the residual polls passed
+    # ---- pchg rows [ja, jb) of this N tile's columns (half 0)
+    tla.set_flag(f_v3_p)
+    tla.wait_flag(f_v3_p)                 # MTE3
+    if nloc > 0:
+        tla.copy(tla.make_tensor(pchg.ptr + ja.to(tla.Int64) * HEAD64 + nt64 * tla.Int64(128), _lay2(nloc, 128, HEAD)),
+                 tla.make_tensor(ubp_flat.ptr, _lay2(nloc, 128, 128)))
+        tla.set_flag(f_m3v_p)
+        tla.wait_flag(f_m3v_p)            # VECTOR: ubp drained
+    # ---- cache rows of [ra, rb): every segment's last min(used, cs) rows, this N tile's columns
+    if n > 0:
+        tla.wait_flag(f_m23_t)            # MTE3: the tile rows are loaded
+        tla.wait_flag(f_v3_t)             # MTE3: the residual polls passed
+        if hist_any == 1:
+            tla.wait_flag(f_m23_h)        # MTE3: our own history reads have completed
+        j = tla.as_numeric(0)
+        for b4 in tla.range(0, B):
+            used = meta[B + b4]
+            if used > 0:
+                lo = meta[b4]
+                tbl64 = tbl[b4].to(tla.Int64)
+                st64 = meta[2 * B + b4].to(tla.Int64)
+                tail = used
+                if tail > cs:
+                    tail = cs
+                wa = lo + used - tail
+                if wa < ra:
+                    wa = ra
+                we = lo + used
+                if we > rb:
+                    we = rb
+                if we > wa:
+                    s0 = ((st64 + (wa - lo).to(tla.Int64)) % cs64).to(tla.Int32)
+                    n1 = we - wa
+                    if s0 + n1 > cs:
+                        n1 = cs - s0
+                    srcoff = tla.Int64((wa - rlo) * BN)
+                    _cache_run(ubt_ptr, state, srcoff, tbl64 * cs64 + s0.to(tla.Int64), n1, nt)
+                    if n1 < we - wa:
+                        _cache_run(ubt_ptr, state, srcoff + tla.Int64(n1 * BN), tbl64 * cs64, we - wa - n1, nt)
+        tla.set_flag(f_m32_t)             # MTE3: all reads of ubt are queued
+        tla.set_flag(f_v2m2_t)            # VECTOR: SIMD is done reading ubt
+    # ---- BSH: rows beyond the valid groups of each slot are zero (this AIV's share of the output rows)
+    if tla.const_expr(not TH):
+        za = out_rows * a // A
+        zb = out_rows * (a + 1) // A
+        if nt == 0:
+            j = tla.as_numeric(0)
+            for b5 in tla.range(0, B):
+                gb = meta[3 * B + b5]
+                ob = meta[4 * B + b5]
+                jj = gb
+                while jj < rpb:
+                    orow = ob + jj
+                    if (orow >= za) and (orow < zb):
+                        if z_done == 0:
+                            tla.wait_flag(f_v3_z)  # MTE3
+                            z_done = 1
+                        tla.copy(tla.make_tensor(out.ptr + orow.to(tla.Int64) * HEAD64, _lay2(1, HEAD, HEAD)), ubz)
+                    jj = jj + 1
+                j = j + gb
+
+
+@tla.jit
+def _copool_norm(ubg, ubn, ubo, out, pchg, meta, B, nt, a, A, prowg,
+                 f_m2v_n, f_v3_o, f_m3v_o, f_m32_n):
+    """R41-B R7: batched RMSNorm after the final grid barrier (every pchg row of the launch is visible).  AIV ``a``
+    (of the A = 2 KG MT AIVs of N tile ``nt``) norms the pooled rows i == nt (mod 4) of its share [ja, jb) = [G a/A,
+    G (a+1)/A) -- the four N-tile AIVs of a share split the rows, as in R41 -- but in batches: per segment b
+    (global group range [j_b, j_b + gb)) the rows i == nt (mod 4) in [lo_r, lo_r + n_r) are pchg rows with stride 4
+    and output rows obase_b + (i - j_b) with stride 4, so they go through _flush_rows (RSTR = 4) in batches of
+    <= 8 rows: one flag handshake per batch instead of one per row."""
+    G = tla.as_numeric(0)
+    for b0 in tla.range(0, B):
+        G = G + meta[3 * B + b0]
+    ja = G * a // A
+    jb = G * (a + 1) // A
+    j = tla.as_numeric(0)
+    lo_r = tla.as_numeric(0)
+    n_r = tla.as_numeric(0)
+    i0 = tla.as_numeric(0)
+    nb = tla.as_numeric(0)
+    orow = tla.as_numeric(0)
+    for bn in tla.range(0, B):
+        gb = meta[3 * B + bn]
+        if gb > 0:
+            if (ja < j + gb) and (jb > j):
+                lo_r = ja
+                if lo_r < j:
+                    lo_r = j
+                n_r = jb
+                if n_r > j + gb:
+                    n_r = j + gb
+                n_r = n_r - lo_r                  # rows of this segment in the share
+                if n_r > 0:
+                    i0 = lo_r + ((nt - lo_r % 4 + 4) % 4)   # first row of the share with i % 4 == nt
+                    if i0 < lo_r + n_r:
+                        nb = (lo_r + n_r - i0 + 3) // 4     # rows i == i0 + 4k in the share
+                        orow = meta[4 * B + bn] + (i0 - j)
+                        while nb > 0:
+                            nbb = nb
+                            if nbb > 8:
+                                nbb = 8
+                            _flush_rows(tla.Int64(0), tla.as_numeric(0), pchg, ubn, ubo, out, ubg, i0, nbb, orow,
+                                        f_m2v_n, f_v3_o, f_m3v_o, f_m32_n, prowg, 3, 4)
+                            i0 = i0 + 4 * nbb
+                            orow = orow + 4 * nbb
+                            nb = nb - nbb
+        j = j + gb
+
+
 # ---------------------------------------------------------------------------
 # kernel
 # ---------------------------------------------------------------------------
@@ -863,26 +1257,53 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
                  T: tla.Int32, MT: tla.Int32, B: tla.Int32, cs: tla.Int32, rpb: tla.Int32, tail_off: tla.Int32,
                  out_rows: tla.Int32, R: tla.Int32, seq: tla.Int32, prowg: tla.Int32,
                  NB: tla.Constexpr[int], PROW: tla.Constexpr[int], HIST: tla.Constexpr[int],
-                 TH: tla.Constexpr[bool]) -> None:
+                 TH: tla.Constexpr[bool],
+                 KG: tla.Constexpr[int] = 1, BMX: tla.Constexpr[int] = BM,
+                 STAGED: tla.Constexpr[bool] = False, COPOOL: tla.Constexpr[bool] = False) -> None:
+    """R40 K split (KG > 1; the defaults trace the unchanged kernel): the core-starved fused path (B < NB_sp, one
+    M tile per 256 rows = 4 MT items on 28 cube cores) deals every N tile as KG K-slice items (t, nt, kg_i), one
+    per block, each a [BMX, BN, HIDDEN / KG] GEMM (BMX = the rows the single M tile carries).  The slices write
+    fp32 partial tiles to GM slots; one extra mode-0 grid barrier precedes the pooling; the kg_i == 0 block (the
+    "owner": the one that pools this N tile and RMSNorms its rows i % 4 == nt, i.e. the pooled-row owner) makes
+    the tile whole for its halves by summing the other slices into its ubt (_ks_reduce), then pools as before.
+    STAGED (T < BMX): x is bound raw and the AIVs copy its rows into the [BM, HIDDEN] scratch
+    behind the partial slots (zero pad rows written once by the host) before one grid barrier, in place of the
+    stage_x_kernel launch.  KG == 1 keeps the original code paths bit for bit (const_expr branches)."""
     dtype16 = x.ptr.dtype
     bid = tla.arch.block_idx()
     K64 = tla.Int64(HIDDEN)
     BK64 = tla.Int64(BK)
     BN64 = tla.Int64(BN)
     HPR64 = tla.Int64(HPR)      # R26: heads per weight tile (kv | gate of one N tile)
+    BK0X = BK0_KS if KG > 1 else BK0     # R41: L0 K step (KG == 1: the original BK0, every constant unchanged)
+    KL0C = BK // BK0X                     # L0 steps per L1 K stage
     MIDB = NB * 8   # stg layout: [mid-tile slots: 8 per block (by N tile and item parity) | per M tile: head 4 | tail 4]
     # meta layout: [base B | used B | table B | start B | groups B | obase B | lens B | need_res B
     #               | first 2MT | tws MT | ts MT | te MT | ioff NB+1 | it 4MT | int 4MT]
     #               (ioff/it/int: the blocks' work lists -- item i of block b is (it[ioff[b] + i], int[ioff[b] + i]))
+    #               R40 (KG > 1): | ikg 4 MT KG | vioff NB+1 | vit 4 MT | vint 4 MT   (K slice of each item; the
+    #               vector-side work lists of the pooled-row owners -- empty for the helper blocks)
     o_first = 7 * B
     o_tws = o_first + 2 * MT
     o_ts = o_tws + MT
     o_te = o_ts + MT
     o_ioff = o_te + MT
     o_it = o_ioff + NB + 1
-    o_int = o_it + 4 * MT
+    if tla.const_expr(KG > 1):
+        o_int = o_it + 4 * MT * KG               # the blocks' lists hold 4 MT KG items (one per block)
+        o_ikg = o_int + 4 * MT * KG
+        o_vioff = o_ikg + 4 * MT * KG
+        o_vit = o_vioff + NB + 1
+        o_vint = o_vit + 4 * MT
+    else:
+        o_int = o_it + 4 * MT
     io = meta[o_ioff + bid]
     nI = meta[o_ioff + bid + 1] - io
+    if tla.const_expr(KG > 1):
+        # R40: the staging scratch lives behind the partial slots of the tilegm allocation (same bytes, bf16 view);
+        # the GEMM window [T - BMX, T) is scratch rows [BM - BMX, BM) under a bias of BM - T rows
+        xs_base = tla.recast_ptr(tilegm.ptr, dtype=dtype16) + (MT * (NT * KG * BMX * BN * 2)).to(tla.Int64)
+        xa = xs_base + tla.Int64((BM - T) * HIDDEN) if STAGED else x.ptr     # the cube's A operand base
     # ------------------------------------------------------------------ cube
     l1a_dr = (tla.flag("l1a0_dr", tla.arch.MTE2, tla.arch.MTE1), tla.flag("l1a1_dr", tla.arch.MTE2, tla.arch.MTE1))
     l1b_dr = (tla.flag("l1b0_dr", tla.arch.MTE2, tla.arch.MTE1), tla.flag("l1b1_dr", tla.arch.MTE2, tla.arch.MTE1))
@@ -895,16 +1316,16 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
     cv_free = tla.cross_flag("cv_free", mode=2)     # both AIVs -> cube: the destination may be overwritten
     xs01 = tla.cross_flag("xs01", mode=1)     # AIV0 -> AIV1 mid-tile handover (symmetric rendezvous)
     gbar = tla.cross_flag("g_bar", mode=0)    # grid barrier (FFTS SyncAll over all AIVs): cross-tile straddle states
-    l1a_ptr = (tla.allocate(BM * BK, dtype16, tla.AddressSpace.l1, 512), tla.allocate(BM * BK, dtype16, tla.AddressSpace.l1, 512))
+    l1a_ptr = (tla.allocate(BMX * BK, dtype16, tla.AddressSpace.l1, 512), tla.allocate(BMX * BK, dtype16, tla.AddressSpace.l1, 512))
     # R26: L1 B = kv / gate [BK, 128] blocks, double buffered (4 x 32 KB = the former 2 x 64 KB)
     l1b_ptr = (tla.allocate(BK * HPR, dtype16, tla.AddressSpace.l1, 512), tla.allocate(BK * HPR, dtype16, tla.AddressSpace.l1, 512),
                tla.allocate(BK * HPR, dtype16, tla.AddressSpace.l1, 512), tla.allocate(BK * HPR, dtype16, tla.AddressSpace.l1, 512))
-    l0a_ptr = (tla.allocate(BM * BK0, dtype16, tla.AddressSpace.l0a, 512), tla.allocate(BM * BK0, dtype16, tla.AddressSpace.l0a, 512))
-    l0b_ptr = (tla.allocate(BK0 * BN, dtype16, tla.AddressSpace.l0b, 512), tla.allocate(BK0 * BN, dtype16, tla.AddressSpace.l0b, 512))
-    l0c_ptr = tla.allocate(BM * BN, tla.Float32, tla.AddressSpace.l0c, 1024)   # L0C capacity is 256 KB: no double buffering
-    like_c = tla.make_tensor(x.ptr, _lay2(BM, BN, BN))
+    l0a_ptr = (tla.allocate(BMX * BK0X, dtype16, tla.AddressSpace.l0a, 512), tla.allocate(BMX * BK0X, dtype16, tla.AddressSpace.l0a, 512))
+    l0b_ptr = (tla.allocate(BK0X * BN, dtype16, tla.AddressSpace.l0b, 512), tla.allocate(BK0X * BN, dtype16, tla.AddressSpace.l0b, 512))
+    l0c_ptr = tla.allocate(BMX * BN, tla.Float32, tla.AddressSpace.l0c, 1024)   # L0C capacity is 256 KB: no double buffering
+    like_c = tla.make_tensor(x.ptr, _lay2(BMX, BN, BN))
     ubt_ptr = tla.allocate(HPR * BN, tla.Float32, tla.AddressSpace.ub, 256)   # Fixpipe SPLIT_M target (128 KB per AIV)
-    ubt_full = tla.make_tensor(ubt_ptr, _lay2(BM, BN, BN))   # cube view: rows [0, 128) -> AIV0 UB, [128, 256) -> AIV1 UB
+    ubt_full = tla.make_tensor(ubt_ptr, _lay2(BMX, BN, BN))   # cube view: rows [0, 128) -> AIV0 UB, [128, 256) -> AIV1 UB
     # R26: the raw weights wkv / wgate [N, K] row-major are read in place.  The GM tile of heads [128 nt, 128 nt + 128)
     # and columns [k64 * BK, +BK) is row-major [128, BK] (stride (HIDDEN, 1)): MTE2 GM RowMajor -> L1 zN with whole
     # 256 B rows; the zN bytes of the [heads, k] tile ARE the nZ layout of the [k, heads] view (probe MODE 6,
@@ -916,7 +1337,7 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
     # 0 / BK0 * HPR do not make up the [BK0, 256] operand: l0b_probe.log MODE 1 / 3.)
     row_w = tla.make_layout(tla.make_shape(HPR, BK), tla.make_stride(HIDDEN, 1))        # raw weight tile [heads, k]
     nz_w = tla.make_layout_with_tag((BK, HPR), dtype16, tla.arch.nZ)                     # the same bytes, [k, heads] view
-    like_b = tla.make_tensor(wgate.ptr, tla.make_layout(tla.make_shape(BK0, BN), tla.make_stride(1, HIDDEN), layoutTag=tla.arch.ColumnMajor))
+    like_b = tla.make_tensor(wgate.ptr, tla.make_layout(tla.make_shape(BK0X, BN), tla.make_stride(1, HIDDEN), layoutTag=tla.arch.ColumnMajor))
     k_l1_count = HIDDEN // BK
     k_l0_count = BK // BK0
     with tla.cube():
@@ -927,99 +1348,209 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
             tla.set_flag(l0b_av[i])
         l1_buf = tla.as_numeric(0)
         l0_buf = tla.as_numeric(0)
+        if tla.const_expr(STAGED):
+            # the AIVs stage x before grid barrier #0 and release the A loads after it (MTE2-ordered); this is the
+            # only extra cv_free consumption of the staged protocol (one pair of sets per block, see the vector side)
+            if nI >= 1:
+                tla.cross_core_wait_flag(cv_free, tla.arch.MTE2)
         for i in tla.range(0, nI):
             t = meta[o_it + io + i]           # work item (t, nt) = one N tile of one M tile (this block's list)
             nt = meta[o_int + io + i]
-            m0 = meta[o_tws + t]              # GEMM window start; short last tile: shifted back (rows [T-BM, T))
+            m0 = meta[o_tws + t]              # GEMM window start; short last tile: shifted back (rows [T-BMX, T))
             shifted = tla.as_numeric(0)
             if m0 != meta[o_ts + t]:
                 shifted = 1   # ... its effective halves are not the UB halves -> GM slot + MTE2 (the AIVs' row0 = off)
             m64 = m0.to(tla.Int64)
             n64 = nt.to(tla.Int64)
             l0_c = tla.make_tensor_like(l0c_ptr, like_c, tla.arch.L0Clayout)
-            for k_l1 in tla.range(0, k_l1_count):
-                k64 = tla.Int64(k_l1)
-                gm_a = tla.make_tensor(x.ptr + m64 * K64 + k64 * BK64, _lay2(BM, BK, HIDDEN))
-                gm_kv = tla.make_tensor(wkv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
-                gm_g = tla.make_tensor(wgate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
-                l1_a = tla.make_tensor_like(l1a_ptr[0] if l1_buf == 0 else l1a_ptr[1], gm_a)
-                l1_kv_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_kv)        # zN [128, BK] copy destination
-                l1_g_ld = tla.make_tensor_like(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], gm_g)
-                l1_kv = tla.make_tensor(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], nz_w)                 # nZ [BK, 128] view (same bytes)
-                l1_g = tla.make_tensor(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], nz_w)
-                if l1_buf == 0:
-                    tla.wait_flag(l1a_av[0])
-                    tla.wait_flag(l1b_av[0])
-                else:
-                    tla.wait_flag(l1a_av[1])
-                    tla.wait_flag(l1b_av[1])
-                tla.copy(l1_a, gm_a)
-                tla.copy(l1_kv_ld, gm_kv)
-                tla.copy(l1_g_ld, gm_g)     # R26: MTE2 issues in order, l1b_dr (below) follows both segments
-                if l1_buf == 0:
-                    tla.set_flag(l1a_dr[0])
-                    tla.set_flag(l1b_dr[0])
-                else:
-                    tla.set_flag(l1a_dr[1])
-                    tla.set_flag(l1b_dr[1])
-                for k_l0 in tla.range(0, k_l0_count):
-                    l1_a0 = tla.tile_view(l1_a, tla.make_shape(BM, BK0), tla.make_coord(0, k_l0))
-                    l1_kv0 = tla.tile_view(l1_kv, tla.make_shape(BK0, HPR), tla.make_coord(k_l0, 0))   # R26: kv / gate
-                    l1_g0 = tla.tile_view(l1_g, tla.make_shape(BK0, HPR), tla.make_coord(k_l0, 0))      #   blocks of this k slice
-                    lb_ptr = l0b_ptr[0] if l0_buf == 0 else l0b_ptr[1]
-                    l0_a = tla.make_tensor_like(l0a_ptr[0] if l0_buf == 0 else l0a_ptr[1], l1_a0)
-                    l0_b = tla.make_tensor_like(lb_ptr, like_b)                 # [BK0, BN] nZ for the MMAD
-                    l0_kv = tla.tile_view(l0_b, tla.make_shape(BK0, HPR), tla.make_coord(0, 0))   # columns [0, 128)
-                    l0_g = tla.tile_view(l0_b, tla.make_shape(BK0, HPR), tla.make_coord(0, 1))    # columns [128, 256)
-                    if k_l0 == 0:
-                        if l1_buf == 0:
-                            tla.wait_flag(l1a_dr[0])
-                            tla.wait_flag(l1b_dr[0])       # R26: set after both GM -> L1 segments
-                        else:
-                            tla.wait_flag(l1a_dr[1])
-                            tla.wait_flag(l1b_dr[1])
-                    if l0_buf == 0:
-                        tla.wait_flag(l0a_av[0])
-                        tla.wait_flag(l0b_av[0])
+            if tla.const_expr(KG == 1):
+                for k_l1 in tla.range(0, k_l1_count):
+                    k64 = tla.Int64(k_l1)
+                    gm_a = tla.make_tensor(x.ptr + m64 * K64 + k64 * BK64, _lay2(BMX, BK, HIDDEN))
+                    gm_kv = tla.make_tensor(wkv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
+                    gm_g = tla.make_tensor(wgate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
+                    l1_a = tla.make_tensor_like(l1a_ptr[0] if l1_buf == 0 else l1a_ptr[1], gm_a)
+                    l1_kv_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_kv)        # zN [128, BK] copy destination
+                    l1_g_ld = tla.make_tensor_like(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], gm_g)
+                    l1_kv = tla.make_tensor(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], nz_w)                 # nZ [BK, 128] view (same bytes)
+                    l1_g = tla.make_tensor(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], nz_w)
+                    if l1_buf == 0:
+                        tla.wait_flag(l1a_av[0])
+                        tla.wait_flag(l1b_av[0])
                     else:
-                        tla.wait_flag(l0a_av[1])
-                        tla.wait_flag(l0b_av[1])
-                    tla.copy(l0_a, l1_a0)
-                    tla.copy(l0_kv, l1_kv0)
-                    tla.copy(l0_g, l1_g0)          # R26: MTE1 in order, the l1b_av release below follows both reads
-                    if k_l0 == k_l0_count - 1:
-                        if l1_buf == 0:
-                            tla.set_flag(l1a_av[0])
-                            tla.set_flag(l1b_av[0])
-                        else:
-                            tla.set_flag(l1a_av[1])
-                            tla.set_flag(l1b_av[1])
-                    tla.set_flag(l0_ab_dr)
-                    tla.wait_flag(l0_ab_dr)
-                    unit_flag = 0b11 if (k_l1 == k_l1_count - 1) and (k_l0 == k_l0_count - 1) else 0b10
-                    init_c = True if (k_l1 == 0) and (k_l0 == 0) else False
-                    tla.mmad(l0_c, l0_a, l0_b, init_c=init_c, unit_flag=unit_flag)
-                    if l0_buf == 0:
-                        tla.set_flag(l0a_av[0])
-                        tla.set_flag(l0b_av[0])
+                        tla.wait_flag(l1a_av[1])
+                        tla.wait_flag(l1b_av[1])
+                    tla.copy(l1_a, gm_a)
+                    tla.copy(l1_kv_ld, gm_kv)
+                    tla.copy(l1_g_ld, gm_g)     # R26: MTE2 issues in order, l1b_dr (below) follows both segments
+                    if l1_buf == 0:
+                        tla.set_flag(l1a_dr[0])
+                        tla.set_flag(l1b_dr[0])
                     else:
-                        tla.set_flag(l0a_av[1])
-                        tla.set_flag(l0b_av[1])
-                    l0_buf = 1 - l0_buf
-                l1_buf = 1 - l1_buf
-            # C/V pass-through: the AIVs have released their UB halves (cv_free) -> Fixpipe L0C -> the two
-            # AIVs' UB directly (SPLIT_M: AIV k receives L0C rows [128k, 128k + 128)), no GM round trip.
-            # The short last tile (window shifted back by off > 0) needs effective halves that are not the
-            # UB halves -> the fp32 tile goes to GM slot nt instead and the AIVs MTE2 their effective halves
-            # (row0 = off); same flag protocol, one slot per N tile (one such tile per launch).
-            tla.cross_core_wait_flag(cv_free, tla.arch.FIX)
-            if shifted == 1:
-                dst = tla.make_tensor(tilegm.ptr + n64 * tla.Int64(BM * BN), _lay2(BM, BN, BN))
-                tla.copy(dst, l0_c, tla.params.CopyL0C2DstParams(unit_flag=0b11))
+                        tla.set_flag(l1a_dr[1])
+                        tla.set_flag(l1b_dr[1])
+                    for k_l0 in tla.range(0, k_l0_count):
+                        l1_a0 = tla.tile_view(l1_a, tla.make_shape(BMX, BK0), tla.make_coord(0, k_l0))
+                        l1_kv0 = tla.tile_view(l1_kv, tla.make_shape(BK0, HPR), tla.make_coord(k_l0, 0))   # R26: kv / gate
+                        l1_g0 = tla.tile_view(l1_g, tla.make_shape(BK0, HPR), tla.make_coord(k_l0, 0))      #   blocks of this k slice
+                        lb_ptr = l0b_ptr[0] if l0_buf == 0 else l0b_ptr[1]
+                        l0_a = tla.make_tensor_like(l0a_ptr[0] if l0_buf == 0 else l0a_ptr[1], l1_a0)
+                        l0_b = tla.make_tensor_like(lb_ptr, like_b)                 # [BK0, BN] nZ for the MMAD
+                        l0_kv = tla.tile_view(l0_b, tla.make_shape(BK0, HPR), tla.make_coord(0, 0))   # columns [0, 128)
+                        l0_g = tla.tile_view(l0_b, tla.make_shape(BK0, HPR), tla.make_coord(0, 1))    # columns [128, 256)
+                        if k_l0 == 0:
+                            if l1_buf == 0:
+                                tla.wait_flag(l1a_dr[0])
+                                tla.wait_flag(l1b_dr[0])       # R26: set after both GM -> L1 segments
+                            else:
+                                tla.wait_flag(l1a_dr[1])
+                                tla.wait_flag(l1b_dr[1])
+                        if l0_buf == 0:
+                            tla.wait_flag(l0a_av[0])
+                            tla.wait_flag(l0b_av[0])
+                        else:
+                            tla.wait_flag(l0a_av[1])
+                            tla.wait_flag(l0b_av[1])
+                        tla.copy(l0_a, l1_a0)
+                        tla.copy(l0_kv, l1_kv0)
+                        tla.copy(l0_g, l1_g0)          # R26: MTE1 in order, the l1b_av release below follows both reads
+                        if k_l0 == k_l0_count - 1:
+                            if l1_buf == 0:
+                                tla.set_flag(l1a_av[0])
+                                tla.set_flag(l1b_av[0])
+                            else:
+                                tla.set_flag(l1a_av[1])
+                                tla.set_flag(l1b_av[1])
+                        tla.set_flag(l0_ab_dr)
+                        tla.wait_flag(l0_ab_dr)
+                        unit_flag = 0b11 if (k_l1 == k_l1_count - 1) and (k_l0 == k_l0_count - 1) else 0b10
+                        init_c = True if (k_l1 == 0) and (k_l0 == 0) else False
+                        tla.mmad(l0_c, l0_a, l0_b, init_c=init_c, unit_flag=unit_flag)
+                        if l0_buf == 0:
+                            tla.set_flag(l0a_av[0])
+                            tla.set_flag(l0b_av[0])
+                        else:
+                            tla.set_flag(l0a_av[1])
+                            tla.set_flag(l0b_av[1])
+                        l0_buf = 1 - l0_buf
+                    l1_buf = 1 - l1_buf
             else:
-                tla.copy(ubt_full, l0_c,
-                         tla.params.CopyL0C2DstParams(unit_flag=0b11, l0c2ub_mode=tla.params.L0C2UBMode.SPLIT_M))
-            tla.cross_core_set_flag(cv_ready, tla.arch.FIX)
+                # R40: this block's K slice [k0, k1) of the item (BK0-column steps; KG slices of the 160 steps,
+                # the last one short); a k_l1 L1 tile that the slice enters or leaves midway is loaded whole and
+                # only its k_l0 sub-range is multiplied.  init_c at the slice's first step, unit_flag at its last.
+                kg = meta[o_ikg + io + i]
+                KSTEPS = HIDDEN // BK0X                   # R41: K steps of BK0X columns per N tile (64: 80)
+                KSTEPS_CE = (KSTEPS + KG - 1) // KG       # per slice (BK0X = 64, KG = 7: 12 x 6 + 8; KG = 3: 27 + 27 + 26)
+                k0 = kg * KSTEPS_CE
+                k1 = k0 + KSTEPS_CE
+                if k1 > KSTEPS:
+                    k1 = KSTEPS
+                l1_0 = k0 // KL0C
+                l1_1 = (k1 + KL0C - 1) // KL0C
+                rows_a = T - m0                      # R41-B R5: valid rows of the tile's window (full tiles: BMX)
+                if rows_a > BMX:
+                    rows_a = BMX
+                gm_a_full = tla.make_tensor(xa, _lay2(BMX, BK, HIDDEN))   # the L1 A tile's compile-time shape
+                for k_l1 in tla.range(l1_0, l1_1):
+                    k64 = tla.Int64(k_l1)
+                    gm_a = tla.make_tensor(xa + m64 * K64 + k64 * BK64, _lay2(rows_a, BK, HIDDEN))
+                    gm_kv = tla.make_tensor(wkv.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)      # R26: kv heads of N tile nt
+                    gm_g = tla.make_tensor(wgate.ptr + n64 * HPR64 * K64 + k64 * BK64, row_w)       # gate heads (same range)
+                    l1_a = tla.make_tensor_like(l1a_ptr[0] if l1_buf == 0 else l1a_ptr[1], gm_a_full)
+                    l1_kv_ld = tla.make_tensor_like(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], gm_kv)        # zN [128, BK] copy destination
+                    l1_g_ld = tla.make_tensor_like(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], gm_g)
+                    l1_kv = tla.make_tensor(l1b_ptr[0] if l1_buf == 0 else l1b_ptr[1], nz_w)                 # nZ [BK, 128] view (same bytes)
+                    l1_g = tla.make_tensor(l1b_ptr[2] if l1_buf == 0 else l1b_ptr[3], nz_w)
+                    if l1_buf == 0:
+                        tla.wait_flag(l1a_av[0])
+                        tla.wait_flag(l1b_av[0])
+                    else:
+                        tla.wait_flag(l1a_av[1])
+                        tla.wait_flag(l1b_av[1])
+                    tla.copy(tla.tile_view(l1_a, tla.make_shape(rows_a, BK), tla.make_coord(0, 0)), gm_a)   # R41-B R5: rows_a rows of the [BMX, BK] tile
+                    tla.copy(l1_kv_ld, gm_kv)
+                    tla.copy(l1_g_ld, gm_g)     # R26: MTE2 issues in order, l1b_dr (below) follows both segments
+                    if l1_buf == 0:
+                        tla.set_flag(l1a_dr[0])
+                        tla.set_flag(l1b_dr[0])
+                    else:
+                        tla.set_flag(l1a_dr[1])
+                        tla.set_flag(l1b_dr[1])
+                    kl0_lo = k0 - k_l1 * KL0C
+                    if kl0_lo < 0:
+                        kl0_lo = 0
+                    kl0_hi = k1 - k_l1 * KL0C
+                    if kl0_hi > KL0C:
+                        kl0_hi = KL0C
+                    for k_l0 in tla.range(kl0_lo, kl0_hi):
+                        l1_a0 = tla.tile_view(l1_a, tla.make_shape(BMX, BK0X), tla.make_coord(0, k_l0))
+                        l1_kv0 = tla.tile_view(l1_kv, tla.make_shape(BK0X, HPR), tla.make_coord(k_l0, 0))   # R26: kv / gate
+                        l1_g0 = tla.tile_view(l1_g, tla.make_shape(BK0X, HPR), tla.make_coord(k_l0, 0))      #   blocks of this k slice
+                        lb_ptr = l0b_ptr[0] if l0_buf == 0 else l0b_ptr[1]
+                        l0_a = tla.make_tensor_like(l0a_ptr[0] if l0_buf == 0 else l0a_ptr[1], l1_a0)
+                        l0_b = tla.make_tensor_like(lb_ptr, like_b)                 # [BK0X, BN] nZ for the MMAD
+                        l0_kv = tla.tile_view(l0_b, tla.make_shape(BK0X, HPR), tla.make_coord(0, 0))  # columns [0, 128)
+                        l0_g = tla.tile_view(l0_b, tla.make_shape(BK0X, HPR), tla.make_coord(0, 1))   # columns [128, 256)
+                        if k_l0 == kl0_lo:
+                            if l1_buf == 0:
+                                tla.wait_flag(l1a_dr[0])
+                                tla.wait_flag(l1b_dr[0])       # R26: set after both GM -> L1 segments
+                            else:
+                                tla.wait_flag(l1a_dr[1])
+                                tla.wait_flag(l1b_dr[1])
+                        if l0_buf == 0:
+                            tla.wait_flag(l0a_av[0])
+                            tla.wait_flag(l0b_av[0])
+                        else:
+                            tla.wait_flag(l0a_av[1])
+                            tla.wait_flag(l0b_av[1])
+                        tla.copy(l0_a, l1_a0)
+                        tla.copy(l0_kv, l1_kv0)
+                        tla.copy(l0_g, l1_g0)          # R26: MTE1 in order, the l1b_av release below follows both reads
+                        if k_l0 == kl0_hi - 1:         # the L1 tile is fully consumed by this slice
+                            if l1_buf == 0:
+                                tla.set_flag(l1a_av[0])
+                                tla.set_flag(l1b_av[0])
+                            else:
+                                tla.set_flag(l1a_av[1])
+                                tla.set_flag(l1b_av[1])
+                        tla.set_flag(l0_ab_dr)
+                        tla.wait_flag(l0_ab_dr)
+                        kstep = k_l1 * KL0C + k_l0
+                        unit_flag = 0b11 if kstep == k1 - 1 else 0b10
+                        init_c = True if kstep == k0 else False
+                        tla.mmad(l0_c, l0_a, l0_b, init_c=init_c, unit_flag=unit_flag)
+                        if l0_buf == 0:
+                            tla.set_flag(l0a_av[0])
+                            tla.set_flag(l0b_av[0])
+                        else:
+                            tla.set_flag(l0a_av[1])
+                            tla.set_flag(l0b_av[1])
+                        l0_buf = 1 - l0_buf
+                    l1_buf = 1 - l1_buf
+            if tla.const_expr(KG == 1):
+                # C/V pass-through: the AIVs have released their UB halves (cv_free) -> Fixpipe L0C -> the two
+                # AIVs' UB directly (SPLIT_M: AIV k receives L0C rows [128k, 128k + 128)), no GM round trip.
+                # The short last tile (window shifted back by off > 0) needs effective halves that are not the
+                # UB halves -> the fp32 tile goes to GM slot nt instead and the AIVs MTE2 their effective halves
+                # (row0 = off); same flag protocol, one slot per N tile (one such tile per launch).
+                tla.cross_core_wait_flag(cv_free, tla.arch.FIX)
+                if shifted == 1:
+                    dst = tla.make_tensor(tilegm.ptr + n64 * tla.Int64(BM * BN), _lay2(BM, BN, BN))
+                    tla.copy(dst, l0_c, tla.params.CopyL0C2DstParams(unit_flag=0b11))
+                else:
+                    tla.copy(ubt_full, l0_c,
+                             tla.params.CopyL0C2DstParams(unit_flag=0b11, l0c2ub_mode=tla.params.L0C2UBMode.SPLIT_M))
+                tla.cross_core_set_flag(cv_ready, tla.arch.FIX)
+            else:
+                # R40: the partial goes to GM slot (t NT + nt) KG + kg (one per slice; the owner adds the other
+                # slices in UB, vector side: shifted route for every tile).  No SPLIT_M for a [BMX, BN] tile: its
+                # row split between the two AIVs is only known for 256 rows.
+                tla.cross_core_wait_flag(cv_free, tla.arch.FIX)
+                slot = (t * NT + nt).to(tla.Int64) * tla.Int64(KG) + kg.to(tla.Int64)
+                dst = tla.make_tensor(tilegm.ptr + slot * tla.Int64(BMX * BN), _lay2(BMX, BN, BN))
+                tla.copy(dst, l0_c, tla.params.CopyL0C2DstParams(unit_flag=0b11))
+                tla.cross_core_set_flag(cv_ready, tla.arch.FIX)
         if nI >= 1:
             tla.cross_core_wait_flag(cv_free, tla.arch.FIX)     # consumes the AIVs' pre-arm: all flags clear at exit
         tla.pipe_barrier(tla.pipes.ALL)
@@ -1070,6 +1601,21 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
     ubo = tla.make_tensor(tla.allocate(8 * HEAD, dtype16, tla.AddressSpace.ub, 256), _lay(8 * HEAD))
     ubw = tla.make_tensor(tla.allocate(FW, tla.Int32, tla.AddressSpace.ub, 256), _lay(FW))
     ubf = tla.make_tensor(tla.allocate(FW, tla.Int32, tla.AddressSpace.ub, 256), _lay(FW))
+    if tla.const_expr(KG > 1):                  # R40 reduction: the owner sums the other K slices into ubt
+        RC = RC_KS if HIST <= 16 else RC_KS // 2  # UB budget: 246 KB at HIST 16, 250 KB at HIST 64 (limit 248 KiB usable)
+        f_m2v_r = (tla.flag("f_m2v_r0", tla.arch.MTE2, tla.arch.VECTOR), tla.flag("f_m2v_r1", tla.arch.MTE2, tla.arch.VECTOR))
+        f_v2m_r = (tla.flag("f_v2m_r0", tla.arch.VECTOR, tla.arch.MTE2), tla.flag("f_v2m_r1", tla.arch.VECTOR, tla.arch.MTE2))
+        ubr_ptr = (tla.allocate(RC * BN, tla.Float32, tla.AddressSpace.ub, 256),     # two RC x 256 f32 chunks (ping-pong)
+                   tla.allocate(RC * BN, tla.Float32, tla.AddressSpace.ub, 256))
+        ubr = (tla.make_tensor(ubr_ptr[0], _lay2(RC, BN, BN)), tla.make_tensor(ubr_ptr[1], _lay2(RC, BN, BN)))
+        ubr_flat = (tla.make_tensor(ubr_ptr[0], _lay(RC * BN)), tla.make_tensor(ubr_ptr[1], _lay(RC * BN)))
+    else:
+        f_m2v_r = f_v2m_r = ubr = ubr_flat = None
+    if tla.const_expr(STAGED):                 # R40 fused staging: x row in UB -> scratch (MTE2 -> MTE3)
+        f_s23 = tla.flag("f_s23", tla.arch.MTE2, tla.arch.MTE3)
+        f_s32 = tla.flag("f_s32", tla.arch.MTE3, tla.arch.MTE2)
+    else:
+        f_s23 = f_s32 = None
     with tla.vector():
         k = tla.arch.sub_block_idx()
         R64 = R.to(tla.Int64)
@@ -1082,10 +1628,33 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
         STW64 = tla.Int64(STW)
         FW64 = tla.Int64(FW)
         NT64 = tla.Int64(NT)
-        # pre-arms: buffers free / nothing in flight (each is waited once per use and re-set after it)
+        if tla.const_expr(STAGED):
+            # R40 fused staging (sp_kernel's STAGED protocol): x[T, 5120] -> scratch rows [BM - T, BM) (x is the raw
+            # input; the scratch is biased by BM - T rows on the cube side), one row per copy through 10 KB of ubt
+            # (free here), rows strided over the 2 NB AIVs; rows [0, BM - T) are zero once and for all (host).
+            # Grid barrier #0: every row is in place -> the release below opens the cubes' A loads (their pre-loop
+            # MTE2 wait); the pre-arm that follows is the per-item Fixpipe wait's token, as in the unstaged protocol.
+            tla.set_flag(f_s32)
+            aid = bid * 2 + k
+            NA = 2 * NB
+            ubrow = tla.make_tensor(tla.recast_ptr(ubt_ptr, dtype=dtype16), _lay(HIDDEN))
+            for r in tla.range(aid, T, NA):
+                tla.wait_flag(f_s32)                                # MTE2: the previous row has left UB
+                tla.copy(ubrow, _flat(x.ptr, HIDDEN, r.to(tla.Int64) * K64))
+                tla.set_flag(f_s23)
+                tla.wait_flag(f_s23)                                # MTE3
+                tla.copy(_flat(xs_base, HIDDEN, (BM - T + r).to(tla.Int64) * K64), ubrow)
+                tla.set_flag(f_s32)
+            tla.pipe_barrier(tla.pipes.ALL)
+            tla.cross_core_set_flag(gbar, tla.arch.MTE3)
+            tla.cross_core_wait_flag(gbar, tla.arch.MTE2)
+            tla.cross_core_set_flag(cv_free, tla.arch.MTE2)         # -> the cubes' pre-loop MTE2 wait (A loads): same pipe as the barrier wait
+        # pre-arms: buffers free / nothing in flight (each is waited once per use and re-set after it).
+        # STAGED: on MTE2, i.e. ordered after the barrier wait above -- on VECTOR the token could be the one the cubes'
+        # pre-loop wait consumes, before the staged x rows are in place (the barrier wait stalls MTE2 only).
         tla.set_flag(f_v2m2_t)
         tla.set_flag(f_m32_t)
-        tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)   # the UB halves / GM slots are free: opens the hand-off
+        tla.cross_core_set_flag(cv_free, tla.arch.MTE2 if STAGED else tla.arch.VECTOR)   # the UB halves / GM slots are free: opens the hand-off
         gam_done = tla.as_numeric(0)
         z_done = tla.as_numeric(0)
         # carried across the item loop into the deferred phase after the grid barrier (DSL rule: initialise
@@ -1110,11 +1679,42 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
         tla.set_flag(f_m2v_g)
         _zero_row16(ubz_flat)
         tla.set_flag(f_v3_z)
-        io = meta[o_ioff + bid]
-        nIv = meta[o_ioff + bid + 1] - io
+        if tla.const_expr(KG > 1):
+            tla.set_flag(f_v2m_r[0])            # R40: reduction chunk buffers free
+            tla.set_flag(f_v2m_r[1])
+            io = meta[o_vioff + bid]            # R40: the vector work list holds the pooled-row owners' items (kg == 0;
+            nIv = meta[o_vioff + bid + 1] - io  #     the helper blocks pool nothing and only take part in the barriers)
+            o_it_v, o_int_v = o_vit, o_vint
+            # ---- loop A: cube hand-off of this block's slice (one item per block in a K-split plan).  Every block
+            #      waits its own cv_ready (its partial is in the GM slot); a helper (kg != 0, nothing to pool) releases
+            #      its cube for the final wait here, an owner releases it inside its item (the slot read).  Then ONE grid
+            #      barrier (mode 0): the owners' reduction reads follow every helper's write.
+            ioc = meta[o_ioff + bid]
+            nIc = meta[o_ioff + bid + 1] - ioc
+            for ia in tla.range(0, nIc):
+                tla.cross_core_wait_flag(cv_ready, tla.arch.VECTOR)               # this block's slice is written
+                if tla.const_expr(not COPOOL):                                    # (co-pooling: _copool_work releases once per AIV)
+                    if meta[o_ikg + ioc + ia] != 0:
+                        tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)         # helper: -> the cube's final wait
+            tla.pipe_barrier(tla.pipes.ALL)
+            tla.cross_core_set_flag(gbar, tla.arch.MTE3)
+            tla.cross_core_wait_flag(gbar, tla.arch.MTE2)
+            if tla.const_expr(COPOOL):
+                # R41: one M tile -- the 2 KG AIVs of every N tile co-pool it (no owner items); the final grid
+                # barrier below is the pchg exchange, the norm pass follows it
+                nIv = 0
+                _copool_work(ubt_flat, ubt_ptr, ubh_ptr, ubh_flat, ubp_flat, ubx, ubz, ubw, ubf, pchg, flags, state,
+                             out, tilegm, meta, tbl, meta[o_int + ioc], (meta[o_it + ioc] * KG + meta[o_ikg + ioc]) * 2 + k,
+                             (2 * NB) // NT, T, B, cs, rpb, out_rows, R, seq, NB // (NT * KG), o_tws, o_ts, o_te, KG, BMX, HIST, TH,
+                             f_v2m_h, f_m2v_h, f_m23_h, f_v3_p, f_m3v_p, f_v3_w, f_m3v_w, f_m2v_f, f_m2v_t, f_m23_t, f_m32_t,
+                             f_v2m2_t, f_m2v_r, f_v2m_r, ubr_flat, RC, f_v3_z, f_v3_t, cv_free, ubs, f_vr_m2)
+        else:
+            io = meta[o_ioff + bid]
+            nIv = meta[o_ioff + bid + 1] - io
+            o_it_v, o_int_v = o_it, o_int
         for i in tla.range(0, nIv):
-            t = meta[o_it + io + i]             # work item (t, nt): one N tile of one M tile (this block's list)
-            nt = meta[o_int + io + i]
+            t = meta[o_it_v + io + i]           # work item (t, nt): one N tile of one M tile (this block's list)
+            nt = meta[o_int_v + io + i]
             tws = meta[o_tws + t]               # GEMM window start (the tile's rows are [tws, tws + 256))
             ts = meta[o_ts + t]                 # effective row range of the tile [ts, te)
             te = meta[o_te + t]
@@ -1128,6 +1728,8 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
             shifted = tla.as_numeric(0)        # short last tile: the tile came through the GM slots (cube side: same predicate)
             if off > 0:
                 shifted = 1
+            if tla.const_expr(KG > 1):
+                shifted = 1                     # R40: every tile comes through the GM slots (cube side: same branch)
             if off > HPR:
                 off = HPR
             row0 = k * HPR
@@ -1196,13 +1798,20 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
             cb_base = tla.as_numeric(0)    # pooled rows of this N tile already copied from ubp to pchg (chunked: ubp holds PROW rows)
             n_loc = tla.as_numeric(0)      # ubp rows of the current chunk (= n_owned - cb_base)
             dst0 = tla.as_numeric(0)       # first pchg row of the current chunk (DSL rule: initialised before the loop)
-            tla.cross_core_wait_flag(cv_ready, tla.arch.VECTOR)   # this N tile is in ubt (SPLIT_M) / in GM slot nt
+            if tla.const_expr(KG == 1):
+                tla.cross_core_wait_flag(cv_ready, tla.arch.VECTOR)   # this N tile is in ubt (SPLIT_M) / in GM slot nt
             if shifted == 1:
                 tla.set_flag(f_vr_m2)
                 tla.wait_flag(f_vr_m2)          # MTE2: ordered after the ready wait
                 tla.wait_flag(f_v2m2_t)         # MTE2: SIMD is done reading ubt
                 tla.wait_flag(f_m32_t)          # MTE2: MTE3 is done reading ubt
-                src = tla.make_tensor(tilegm.ptr + nt64 * tla.Int64(BM * BN) + tla.Int64(row0 * BN), _lay2(HPR, BN, BN))
+                if tla.const_expr(KG == 1):
+                    src = tla.make_tensor(tilegm.ptr + nt64 * tla.Int64(BM * BN) + tla.Int64(row0 * BN), _lay2(HPR, BN, BN))
+                else:
+                    slot = (t64 * tla.Int64(NT) + nt64) * tla.Int64(KG * BMX * BN)   # R40: the owner's own slice, slot (t NT + nt) KG
+                    src = tla.make_tensor(tilegm.ptr + slot + tla.Int64(row0 * BN), _lay2(HPR, BN, BN))
+                if tla.const_expr(STAGED):
+                    tla.wait_flag(f_s32)          # MTE2: the staging row (ubt's first 10 KB) has been copied out
                 tla.copy(ubt, src)
                 tla.set_flag(f_m2v_t)
                 tla.set_flag(f_m23_t)
@@ -1219,6 +1828,8 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
             if shifted == 1:
                 tla.wait_flag(f_m2v_t)      # VECTOR: the GM slot has been copied out
                 tla.cross_core_set_flag(cv_free, tla.arch.VECTOR)   # release the slot now (ubt is private)
+            if tla.const_expr(KG > 1):
+                _ks_reduce(ubt_flat, tilegm, t64, nt64, row0, rs, hb, re, f_m2v_r, f_v2m_r, ubr_flat, RC, BMX, KG)
             if i > 0:
                 tla.wait_flag(f_m3v_p)   # VECTOR: ubp drained by the previous item's publish
             # ---- main pass (loop 1): groups whose last row is in this half; a group whose head lies
@@ -1651,14 +2262,22 @@ def fused_kernel(x: tla.Tensor, wkv: tla.Tensor, wgate: tla.Tensor, state: tla.T
         tla.pipe_barrier(tla.pipes.ALL)
         tla.cross_core_set_flag(gbar, tla.arch.MTE3)
         tla.cross_core_wait_flag(gbar, tla.arch.MTE2)
+        if tla.const_expr(COPOOL):
+            # R41: pooled rows i % 4 == nt of this AIV's share, from the four N tiles' pchg rows
+            if gam_done == 0:
+                tla.wait_flag(f_m2v_g)
+                gam_done = 1
+            _copool_norm(ubg, ubn, ubo, out, pchg, meta, B, meta[o_int + meta[o_ioff + bid]],
+                         (meta[o_it + meta[o_ioff + bid]] * KG + meta[o_ikg + meta[o_ioff + bid]]) * 2 + k,
+                         (2 * NB) // NT, prowg, f_m2v_n, f_v3_o, f_m3v_o, f_m32_n)
         # deferred rows of the cross-tile straddle groups (after the grid barrier all states are visible):
         # for each of this block's items (t, 0) whose tile start lies inside such a group (predicate
         # recomputed), AIV0 merges per N tile the head state (slot (t, ntx) "head": published by the AIV1 of
         # the item (t - 1, ntx)) with the tail state (slot (t, ntx) "tail": published by the AIV0 of the item
         # (t, ntx)), finalises one norm row, RMSNorms and stores it
         for i2 in tla.range(0, nIv):
-            t2 = meta[o_it + io + i2]
-            nt2 = meta[o_int + io + i2]
+            t2 = meta[o_it_v + io + i2]
+            nt2 = meta[o_int_v + io + i2]
             if (nt2 == 0) and (t2 > 0) and (k == 0):
                 ts2 = meta[o_ts + t2]
                 first2 = meta[o_first + t2 * 2]
@@ -2410,7 +3029,7 @@ def _table_dev(state_block_table, B, device_index):
     return None, _snap(t)          # R22: (snapshot list, key bytes)
 
 
-def _tile_table(T, base, seg_len, used, start, ratio, NB, clamp=True, bm=BM, ns=1):
+def _tile_table(T, base, seg_len, used, start, ratio, NB, clamp=True, bm=BM, ns=1, kg=1, unshift=False):
     """M tiles + N-tile-level work items.  Tile t covers the rows [ts, te) = [256 t, min(256 t + 256, T)); only
     the very last tile is short and its GEMM window is shifted back to [T - 256, T).  Work items (t, nt) = one
     N tile of one M tile are ordered like the CATLASS example's swizzle (groups of 3 M rows x 4 N columns,
@@ -2422,7 +3041,12 @@ def _tile_table(T, base, seg_len, used, start, ratio, NB, clamp=True, bm=BM, ns=
     (t, 0) also writes the BSH zero rows and finalises the tile's cross-tile straddle row after the barrier.
     num_cores is a scheduling hint only: the four N tiles of an M tile must sit on four distinct blocks, so a
     hint below 4 is rounded up to 4 (results do not depend on it).  Returns per tile: tws, ts, te, the per-block
-    work lists (ioff / it / int) and the first nominally-overlapping segment index per (tile, half)."""
+    work lists (ioff / it / int) and the first nominally-overlapping segment index per (tile, half).
+
+    R40 K split (kg > 1, the core-starved fused path only): every N tile of every M tile becomes kg work items
+    (t, nt, k slice), item index (4 t + nt) kg + kg_i, one per block (the caller passes NB = 4 MT kg); the
+    slice index is returned as ``ikg`` and the pooled-row owners (kg_i == 0) get the vector-side work lists
+    ``vioff / vit / vint`` (empty for the helper blocks)."""
     MT = (T + bm - 1) // bm
     if clamp:
         NB = max(4, min(NB, 4 * MT))
@@ -2431,19 +3055,41 @@ def _tile_table(T, base, seg_len, used, start, ratio, NB, clamp=True, bm=BM, ns=
     ts = (np.arange(MT, dtype=np.int64) * bm).astype(np.int32)
     te = np.minimum(ts.astype(np.int64) + bm, T).astype(np.int32)
     tws = np.where(ts.astype(np.int64) + bm <= T, ts, T - bm).astype(np.int32)
-    idx = np.arange(4 * MT * ns)                  # item index = ns (4 t + nt) + ins (swizzle order, see above;
-                                                   # ins = N sub-tile of the segment-parallel N split, 0 when ns == 1)
-    blk = idx % NB                                # round-robin deal
-    order = np.lexsort((idx, blk))                # block-major, item order inside a block
-    it = (idx[order] // (4 * ns)).astype(np.int32)
-    int_ = ((idx[order] % (4 * ns)) // ns).astype(np.int32)
-    ins = (idx[order] % ns).astype(np.int32)
-    ioff = np.searchsorted(blk[order], np.arange(NB + 1)).astype(np.int32)
+    if unshift:
+        # R41-B R5: the single short tile keeps its window at row 0 (the cube loads only x's valid rows; the
+        # tile's pad rows are never consumed) instead of the staged, shifted window [T - bm, T)
+        tws = ts.copy()
+    if kg > 1:
+        idx = np.arange(4 * MT * kg)              # item index = (4 t + nt) kg + k slice
+        blk = idx % NB                            # one item per block
+        order = np.lexsort((idx, blk))
+        it = (idx[order] // (4 * kg)).astype(np.int32)
+        int_ = ((idx[order] // kg) % 4).astype(np.int32)
+        ikg = (idx[order] % kg).astype(np.int32)
+        ioff = np.searchsorted(blk[order], np.arange(NB + 1)).astype(np.int32)
+        own = ikg == 0                            # vector side: the kg == 0 block of every N tile owns the tile
+        vblk = blk[order][own]
+        vioff = np.searchsorted(vblk, np.arange(NB + 1)).astype(np.int32)
+        vit, vint = it[own], int_[own]
+    else:
+        idx = np.arange(4 * MT * ns)                  # item index = ns (4 t + nt) + ins (swizzle order, see above;
+                                                       # ins = N sub-tile of the segment-parallel N split, 0 when ns == 1)
+        blk = idx % NB                                # round-robin deal
+        order = np.lexsort((idx, blk))                # block-major, item order inside a block
+        it = (idx[order] // (4 * ns)).astype(np.int32)
+        int_ = ((idx[order] % (4 * ns)) // ns).astype(np.int32)
+        ins = (idx[order] % ns).astype(np.int32)
+        ioff = np.searchsorted(blk[order], np.arange(NB + 1)).astype(np.int32)
     ends = np.asarray(base, dtype=np.int64) + np.asarray(seg_len, dtype=np.int64)
     rs = ts.astype(np.int64)[:, None] + np.array([0, HPR])[None, :]   # effective half starts
     first = np.searchsorted(ends, rs.reshape(-1), side="right").astype(np.int32)
-    return {"MT": MT, "NB": NB, "tws": tws, "ts": ts, "te": te, "ioff": ioff, "it": it, "int": int_, "ins": ins,
-            "first": first}
+    tab = {"MT": MT, "NB": NB, "tws": tws, "ts": ts, "te": te, "ioff": ioff, "it": it, "int": int_,
+           "first": first}
+    if kg > 1:
+        tab.update({"ikg": ikg, "vioff": vioff, "vit": vit, "vint": vint})
+    else:
+        tab["ins"] = ins
+    return tab
 
 
 def _sp_sord(base, used, start, ratio, NB, hist):
@@ -2515,6 +3161,34 @@ def _owned_bound(ts, te, tws, base, lens, used, start, ratio):
     return best
 
 
+def _copool_spans_fit(T, base, used, start, ratio, groups, MT, kg):
+    """R41 co-pooling guard: an AIV loads the union of its cache-row range and the token rows of its groups
+    into ubt (HPR = 128 rows); the per-AIV union span is computed here with the kernel's arithmetic
+    (_copool_work) and co-pooling is used only when every span fits."""
+    A = 2 * kg * MT
+    a = np.arange(A, dtype=np.int64)
+    G = int(np.sum(groups))
+    ja = G * a // A
+    jb = G * (a + 1) // A
+    rlo = T * a // A
+    rhi = T * (a + 1) // A
+    j = 0
+    for b in range(len(groups)):
+        gb = int(groups[b])
+        if gb > 0:
+            lo = int(base[b])
+            smod = int(start[b]) % ratio
+            g0 = np.maximum(ja - j, 0)
+            g1 = np.minimum(jb - j, gb)
+            f_lo = np.maximum(lo + g0 * ratio - smod, lo)
+            f_hi = np.minimum(lo + (g1 - 1) * ratio - smod + ratio, lo + int(used[b]))
+            sel = g1 > g0
+            rlo = np.where(sel, np.minimum(rlo, f_lo), rlo)
+            rhi = np.where(sel, np.maximum(rhi, f_hi), rhi)
+        j += gb
+    return bool(np.all(rhi - rlo <= HPR))
+
+
 def _host_plan(T, B, seg_row_base, seg_len, used_lens, start_list, ratio, slots, NB_req, is_packed, allow_sp=False):
     """Metadata-derived launch plan (cached by _plan): tile table, output geometry, UB buckets, the
     pchg row count per half and the int32 ``meta`` vector the kernel reads (see fused_kernel for the layout)."""
@@ -2552,20 +3226,49 @@ def _host_plan(T, B, seg_row_base, seg_len, used_lens, start_list, ratio, slots,
     # N split of the segment-parallel cube segment (R14): with NB >= 8 every 256-wide N tile is cut into ns column
     # sub-tiles dealt round-robin over the blocks (per-block traffic A + BN / ns columns of W instead of A + BN)
     ns = (4 if NB_sp >= 16 else 2) if (sp and NB_sp >= 8) else 1
-    tab = _tile_table(T, base, lens, used, start_list, ratio, NB_sp if sp else NB_req, clamp=not sp, bm=bmx, ns=ns)
+    # R40 K split: the fused path leaves 4 MT ns of the NB_req cube cores busy (B < NB_sp: one M tile is four
+    # N-tile items), so its N tiles are cut into kg K slices dealt one per block -- kg = floor(NB_req / (4 MT ns)),
+    # never rounded up (kg = 1 is the unchanged path).  The cube M tile then keeps only the rows the tile carries
+    # (ceil32(T), at least 64: the partial [kg, T, 1024] of the task's bandwidth budget) for a single M tile.
+    kg = 1
+    if (not sp) and 4 * MT * ns < NB_req:
+        kg = NB_req // (4 * MT * ns)
+    # R41: the blocks of a K-split plan co-pool the launch (all 2 NB AIVs share the vector phase)
+    copool = kg > 1 and _copool_spans_fit(T, base, used, start, ratio, groups, MT, kg)
+    if kg > 1:
+        if MT == 1:
+            bmx = min(BM, max(64, ((T + 31) // 32) * 32))
+        else:
+            # R41-B R4b: balanced tile height for the multi-tile decode range -- every tile carries the same rows
+            # (the short last tile is no longer padded to 256 rows), MT = ceil(T / h) tiles
+            bmx = min(BM, ((T + MT - 1) // MT + 31) // 32 * 32)
+            MT = (T + bmx - 1) // bmx
+            kg = NB_req // (4 * MT * ns)       # re-derived from the balanced tile count
+        tab = _tile_table(T, base, lens, used, start_list, ratio, 4 * MT * kg, clamp=False, bm=bmx, ns=1, kg=kg,
+                         unshift=(copool and MT == 1 and T < bmx))
+    else:
+        tab = _tile_table(T, base, lens, used, start_list, ratio, NB_sp if sp else NB_req, clamp=not sp, bm=bmx, ns=ns)
     MT, NB = tab["MT"], tab["NB"]
     prow, hist = _buckets(ratio)
     prowg = max(prow, _owned_bound(tab["ts"], tab["te"], tab["tws"], base, lens, used, start, ratio))
+    if copool:
+        # R41: every pooled row of the tile keeps its own pchg row (the norm pass reads whole rows), and an
+        # AIV's share of groups must fit one ubp chunk
+        g_all = int(sum(groups))
+        if (g_all + 2 * kg - 1) // (2 * kg) > prow:
+            copool = False
+        prowg = max(prowg, g_all)
     need_res = ((start % ratio) != 0) & (used >= ratio - start % ratio)
     meta = np.concatenate([base, used, start,
                            np.asarray(groups, dtype=np.int32), np.asarray(out_row_offsets, dtype=np.int32),
                            lens, need_res.astype(np.int32), tab["first"],
                            tab["tws"], tab["ts"], tab["te"], tab["ioff"], tab["it"], tab["int"]]
-                          + ([tab["ins"], _sp_sord(base, used, start, ratio, NB, hist).astype(np.int32)] if sp else []))   # R33-07: LPT deal
-    return (MT, NB, prow, hist, prowg, meta, out_rows, shape, tail_off, tab, sp, bmx, ns)
+                          + ([tab["ins"], _sp_sord(base, used, start, ratio, NB, hist).astype(np.int32)] if sp else [])   # R33-07: LPT deal
+                          + ([tab["ikg"], tab["vioff"], tab["vit"], tab["vint"]] if kg > 1 else []))   # R40: K-slice index, vector work lists
+    return (MT, NB, prow, hist, prowg, meta, out_rows, shape, tail_off, tab, sp, bmx, ns, kg, copool)
 
 
-def _workspace(device_index, NB, MT, B, prowg, sp_only=False):
+def _workspace(device_index, NB, MT, B, prowg, sp_only=False, kg=1, bmx=BM):
     ws = _WS_FUSED.get(device_index)
     if ws is None:
         ws = _WS_FUSED[device_index] = {}
@@ -2577,7 +3280,15 @@ def _workspace(device_index, NB, MT, B, prowg, sp_only=False):
             ws[name] = (n, buf)
             return buf
         return cur[1]
-    tilegm = grow("tilegm", RING * BM * BN, torch.float32)
+    # R40: the K split keeps one partial [bmx, BN] tile per (M tile, N tile, K slice): slot (t NT + nt) kg + kg_i;
+    # kg == 1: the four shifted-tile slots nt.
+    # Behind them (bf16 words of the same allocation) the [BM, HIDDEN] x staging scratch of the K-split kernel
+    # (fused staging, no stage_x_kernel launch): zero rows [0, BM - T) written once here, x rows per launch.
+    tilegm = grow("tilegm", (NT * kg * MT if kg > 1 else RING) * bmx * BN + (BM * HIDDEN // 2 if kg > 1 else 0),
+                  torch.float32)
+    if kg > 1 and ws.get("ks_zeroed") is not tilegm:
+        tilegm[(NT * kg * MT) * bmx * BN:].zero_()      # the scratch's zero rows [0, BM - T): once per allocation
+        ws["ks_zeroed"] = tilegm
     if sp_only:      # the segment-parallel kernel uses the tile slots only (R13)
         return tilegm, None, None, None, None
     flags = grow("flags", B * NT * FW, torch.int32, zero=True)
@@ -2647,12 +3358,12 @@ def _build_plan(x, key_meta, cu_list, used_src, start_src, T, B,
     used_lens = used_src if used_src is not None else list(seg_len)
     start_list = start_src if start_src is not None else [0] * B
     (MT, NB, prow, hist, prowg, meta, out_rows, shape, tail_off, tab,
-     sp, bmx, ns) = _host_plan(
+     sp, bmx, ns, kg, copool) = _host_plan(
         T, B, seg_row_base, seg_len, used_lens, start_list, ratio, slots,
         NB_req, is_packed, allow_sp=True)
     rpb = (seg_len[0] + ratio - 1) // ratio if B else 0
     ent = [MT, NB, prow, hist, prowg, meta, out_rows, shape, tail_off, tab,
-           None, rpb, None, sp, bmx, ns]
+           None, rpb, None, sp, bmx, ns, kg, copool]
     _META_CACHE[key_meta] = ent
     while len(_META_CACHE) > 64:
         _META_CACHE.pop(next(iter(_META_CACHE)))
@@ -2668,6 +3379,10 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan):
     slots, ratio = plan["slots"], plan["ratio"]
     MT, NB, prow, hist, prowg, meta, out_rows, shape, tail_off, tab = ent[:10]
     rpb, sp, bmx, ns = ent[11], ent[13], ent[14], ent[15]
+    kg = ent[16] if len(ent) > 16 else 1
+    copool = ent[17] if len(ent) > 17 else False
+    bx = bmx if kg > 1 else BM                 # R40: cube M-tile rows (trimmed only on the K-split path)
+    kstaged = kg > 1 and T < bmx and not copool   # R40 staging (R41-B R5: a co-pooling single tile reads x directly)
     assert T >= 1, "empty input is handled by the caller"
     assert tuple(int(v) for v in out.shape) == tuple(shape), (
         "output shape %s differs from the launch plan %s"
@@ -2682,10 +3397,10 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan):
         x = x.contiguous()
     x_ptr = x.data_ptr()
     xr_ptr = None
-    if T < BM:
+    if T < bx and not kstaged:
         # One short M tile: its GEMM window [T - 256, T) lives in a scratch.
         # Segment-parallel mode copies x in inside the kernel (no second launch);
-        # otherwise stage_x_kernel does it.
+        # otherwise stage_x_kernel does it.  (R40: the K-split kernel stages x itself as well.)
         if sp and bmx > T:
             buf = _STAGE_WS.get(device_index)
             if buf is None:
@@ -2712,7 +3427,7 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan):
             table_dev = ent[12] = torch.tensor(
                 table_ent[0] if table_ent is not None else list(range(B)),
                 dtype=torch.int32, device=x.device)
-    tilegm, flags, pflg, stg, pchg = _workspace(device_index, NB, MT, B, prowg, sp)
+    tilegm, flags, pflg, stg, pchg = _workspace(device_index, NB, MT, B, prowg, sp, kg, bmx)
     _WS_FUSED[device_index]["tiles"] = tab
     if sp:
         seq = 0       # the segment-parallel kernel takes no sequence tag (mode 0/2 flags)
@@ -2735,6 +3450,15 @@ def _desc(x, wkv, wgate, state_cache, norm_w, out, plan):
         scalars = (T, B, slots, rpb, tail_off, out_rows, ratio)
         kernel_fn = sp_kernel
         consts = (NB, hist, is_packed, staged, bmx, ns, pdbm, ps)
+    elif kg > 1:
+        key = ("fused", NB, prow, hist, is_packed, device_index, 5, kg, bmx, kstaged, copool)   # R40 K split / R41 co-pool
+        ptrs = (x_ptr, wkv.data_ptr(), wgate.data_ptr(), state_cache.data_ptr(),
+                out.data_ptr(), tilegm.data_ptr(), flags.data_ptr(),
+                pflg.data_ptr(), stg.data_ptr(), pchg.data_ptr(),
+                meta_dev.data_ptr(), table_dev.data_ptr(), gamma.data_ptr())
+        scalars = (T, MT, B, slots, rpb, tail_off, out_rows, ratio, seq, prowg)
+        kernel_fn = fused_kernel
+        consts = (NB, prow, hist, is_packed, kg, bmx, kstaged, copool)
     else:
         key = ("fused", NB, prow, hist, is_packed, device_index, 5)   # 5: debug switches removed
         ptrs = (x_ptr, wkv.data_ptr(), wgate.data_ptr(), state_cache.data_ptr(),
