@@ -145,6 +145,37 @@ def _ints(v):
     return list(v)
 
 
+def _capturing():
+    """True while the calling thread's current stream is being captured."""
+    return bool(torch_npu.npu.is_current_stream_capturing())
+
+
+def _graph_ident(value):
+    """Host-visible identity of one plan input; never reads device memory.
+
+    An NPU tensor is identified by address/version/shape: the plan depends on its
+    values, so prepare() and the captured call must pass the same tensor after its
+    last write. Host tensors, ndarrays and lists are read directly (no stream op).
+    """
+    if value is None:
+        return None
+    if isinstance(value, torch.Tensor):
+        if value.device.type != "npu":
+            return ("host", tuple(int(v) for v in value.tolist()))
+        return ("npu", int(value.data_ptr()), int(value._version), tuple(int(v) for v in value.shape))
+    if isinstance(value, np.ndarray):
+        return ("host", tuple(int(v) for v in value.tolist()))
+    return ("host", tuple(int(v) for v in value))
+
+
+def _graph_key(x, state_cache, cmp_ratio, state_block_table, cu_seqlens, seqused, start_pos):
+    """Buffer identity of a captured launch; computable without a D2H."""
+    return (_device_index(x), int(cmp_ratio), tuple(int(v) for v in x.shape),
+            tuple(int(v) for v in state_cache.shape),
+            _graph_ident(state_block_table), _graph_ident(cu_seqlens),
+            _graph_ident(seqused), _graph_ident(start_pos))
+
+
 class _MetaRing:
     """Pinned host ring (one slot per in-flight call); upload = one H2D on the current stream.  Before the
     ring wraps (host more than ``nslots`` launches ahead of the device) the host waits for the event recorded
@@ -252,6 +283,8 @@ _TBL32 = {}       # int64 device block table identity -> int32 device copy (cast
 _SEQ = {}         # device index -> next sequence number for GM flags
 _META_CACHE = {}   # metadata key -> launch plan (host-side scheduling only; no tensor data)
 _PLAN_LOCK = Lock()  # guards _META_CACHE insertion (the plan itself is read-only afterwards)
+_PREPARED = OrderedDict()  # graph key -> plan built by prepare() (a captured launch looks it up by buffer identity)
+_PREPARED_MAX = 16
 _LAUNCHERS = {}   # (compiled key, metadata key) -> _Launcher (payload template; host-side only)
 _FAST_LAUNCH = os.environ.get("MEGA_FAST_LAUNCH", "1") != "0"
 # MEGA_FAST_LAUNCH_CHECK=1 compares the patched payload with the packer's on every launch (validation runs)
@@ -3344,6 +3377,16 @@ def _plan(x, state_cache, cmp_ratio, state_block_table, cu_seqlens, seqused,
     cube core count -- nothing on tensor data -- so repeated calls with the same
     metadata reuse the plan (and the int32 metadata upload it owns).
     """
+    if _capturing():
+        # Control values cannot be read back inside a capture: reuse the plan
+        # prepare() built outside it for exactly these buffers.
+        prepared = _PREPARED.get(_graph_key(x, state_cache, cmp_ratio, state_block_table,
+                                             cu_seqlens, seqused, start_pos))
+        if prepared is None:
+            raise RuntimeError(
+                "mega_compressor: graph capture requires prepare(...) with the same tensors "
+                "and control values before the capture")
+        return prepared
     if len(x.shape) != 2:
         raise ValueError("x requires [T, 5120]: the BSH layout is not supported")
     ratio = int(cmp_ratio)
@@ -3513,6 +3556,13 @@ def _desc(x, w_kv, w_gate, state_cache, norm_weight_cmpkv, out, plan, eps=None):
     _WS_FUSED[device_index]["tiles"] = tab
     if sp:
         seq = 0       # the segment-parallel kernel takes no sequence tag (mode 0/2 flags)
+    elif _capturing():
+        # A replay repeats the captured payload, so the sequence tag cannot advance.
+        # Zero the GM flag slots inside the graph instead: every replay then starts
+        # from the same state as a fresh eager launch with seq == 1.
+        flags.zero_()
+        pflg.zero_()
+        seq = 1
     else:
         seq = _SEQ.get(device_index, 1)
         if seq > (1 << 30):
@@ -3614,3 +3664,31 @@ def _launch(desc):
             launcher.launch(args, ptrs, scalars, NB)
             return
     fn(*args, block_num=NB)
+
+
+def prepare(x, w_kv, w_gate, state_cache, norm_weight_cmpkv, cmp_ratio,
+            state_block_table=None, cu_seqlens=None, seqused=None, start_pos=None,
+            eps=None):
+    """Build the plan and warm every cache a captured launch reads.
+
+    Run once per graph, outside capture, with the exact buffers and control
+    values the captured call will use (later changes to the control values need
+    a new prepare + capture). The capture itself then only looks the plan up by
+    buffer identity and issues the launches: no D2H, no allocation and no event
+    synchronization run inside the capture. The captured call must pass a fixed
+    output buffer (``out=``).
+    """
+    if _capturing():
+        raise RuntimeError("mega_compressor.prepare must run outside graph capture")
+    with torch.npu.device(x.device):
+        plan = _plan(x, state_cache, cmp_ratio, state_block_table, cu_seqlens, seqused, start_pos)
+        out = torch.empty(tuple(plan["ent"][7]), dtype=torch.bfloat16, device=x.device)
+        # A private cache copy: preparing a plan must not mutate the caller's cache.
+        warm_cache = torch.empty_like(state_cache)
+        _launch(_desc(x, w_kv, w_gate, warm_cache, norm_weight_cmpkv, out, plan, eps=eps))
+        torch.npu.synchronize()
+        _PREPARED[_graph_key(x, state_cache, cmp_ratio, state_block_table,
+                             cu_seqlens, seqused, start_pos)] = plan
+        while len(_PREPARED) > _PREPARED_MAX:
+            _PREPARED.pop(next(iter(_PREPARED)))
+        return plan

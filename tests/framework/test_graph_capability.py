@@ -134,14 +134,20 @@ def test_only_proven_record_declares_capture_and_keeps_others_conservative():
     from tools.audit_graph_replay import audit_declarations
     from tests.production_inventory import LEGACY_KERNEL_IDS
 
+    proven = {
+        "cann/attention/single_decode_fia_v1": (
+            GraphCapability.NEEDS_PARAM_UPDATE, ("actual_seq_lengths_kv",),
+        ),
+        "catlass_dsl/compressor/mega_compressor/Ascend950": (
+            GraphCapability.CAPTURE_SAFE, (),
+        ),
+    }
     registry = KernelRegistry(_builtin_descriptors())
     audit_declarations(registry.descriptors())
     assert sorted(d.kernel_id for d in registry.descriptors()) == sorted(LEGACY_KERNEL_IDS)
     for descriptor in registry.descriptors():
-        if descriptor.kernel_id == "cann/attention/single_decode_fia_v1":
-            assert registry.graph_requirements(descriptor.kernel_id) == (
-                GraphCapability.NEEDS_PARAM_UPDATE, ("actual_seq_lengths_kv",),
-            )
+        if descriptor.kernel_id in proven:
+            assert registry.graph_requirements(descriptor.kernel_id) == proven[descriptor.kernel_id]
             assert descriptor.graph_replay.validated_kernel_id == descriptor.kernel_id
             assert descriptor.graph_replay.validation_tests
             restored = descriptor_from_dict(json.loads(json.dumps(descriptor.to_dict())))

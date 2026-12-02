@@ -13,9 +13,23 @@ from flashinfer.operators.compressor.mega_compressor.operator import (
     OPERATOR,
     ROW,
 )
-from flashinfer.runtime import CapabilityCase, KernelConstraints, ShapeRange
+from flashinfer.runtime import CapabilityCase, GraphCapability, KernelConstraints, ShapeRange
+from flashinfer.runtime.schema import GraphReplaySpec
 
 from .runner import CatlassDslMegaCompressorRunner
+
+_KERNEL_ID = "catlass_dsl/compressor/mega_compressor/Ascend950"
+
+# A captured launch reuses the plan prepare() built for the exact buffers and
+# control values: no host parameter is rewritten before replay.
+_GRAPH_REPLAY = GraphReplaySpec(
+    validated_kernel_id=_KERNEL_ID,
+    validation_tests=(
+        "tests/framework/test_mega_compressor_graph_npu.py::test_graph_capture_replay_matches_eager",
+    ),
+    validated_environment="Ascend950DT_9582; torch 2.14.0+cpu; torch_npu 2.14.0; CANN 9.2.1",
+    strategy="none",
+)
 
 
 def _dtype_signatures():
@@ -55,7 +69,7 @@ def _weight_layouts(signature):
 
 IMPLEMENTATION = CatlassDslImplementation(
     operator=OPERATOR,
-    kernel_id="catlass_dsl/compressor/mega_compressor/Ascend950",
+    kernel_id=_KERNEL_ID,
     target_soc="Ascend950",
     support=Support(
         dimensions={
@@ -97,4 +111,6 @@ IMPLEMENTATION = CatlassDslImplementation(
     constraints=KernelConstraints(dtype_signatures=_dtype_signatures()),
     source=PythonKernel(language="catlass_dsl"),
     runner_factory=CatlassDslMegaCompressorRunner,
+    graph_capability=GraphCapability.CAPTURE_SAFE,
+    graph_replay=_GRAPH_REPLAY,
 )
